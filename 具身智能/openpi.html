@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenPi (π₀.₅ / π₀) 机器人多模态大模型 架构分析</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; color: #0b2b52; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; color: #0b2b52; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; color: #0b2b52; font-weight: 600; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .code-path { font-size: 0.85em; color: #4b5563; background: #f9fafb; border-left: 3px solid #9aa0a6; padding: 6px 12px; margin: 6px 0 4px; }
+  .code-path code { background: #e8eefc; padding: 1px 4px; border-radius: 3px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+  .formula { font-family: "SF Mono", Menlo, Consolas, monospace; background: #f9fafb; border-left: 3px solid #1668dc; padding: 8px 12px; }
+  .pseudocode { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 0.88em; background: #f9fafb; border-left: 3px solid #d93025; padding: 10px 14px; overflow-x: auto; white-space: pre; }
+  /* 可折叠层级 */
+  details { border: 1px solid #e5e7eb; border-radius: 6px; margin: 10px 0; padding: 6px 12px; background: #fdfdfe; }
+  details details { border-left: 3px solid #c5cbd2; margin: 8px 0 8px 0; background: #fafbfc; }
+  details details details { border-left: 3px solid #e5e7eb; }
+  summary { cursor: pointer; font-weight: 600; color: #0b2b52; outline: none; padding: 4px 0; }
+  summary:hover { color: #1668dc; }
+  summary::before { content: "▸ "; color: #1668dc; }
+  details[open] > summary::before { content: "▾ "; }
+</style>
+</head>
+<body>
+
+<h1>OpenPi (π₀.₅ / π₀) 架构分析</h1>
+<p class="subtitle">一句话摘要：2.3B+311M 双骨干（PaliGemma-3B/2B + Gemma-300M）· 10,000+小时真机动作演练 · Flow-matching (FM) 扩散去噪算法 · 机械臂动作控制 VLA 端到端闭环模型</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，但正文与表格均可读；各节可点击标题折叠。</p>
+
+<h2>目录</h2>
+<ul class="toc">
+  <li><a href="#sec0">0. 模型介绍</a></li>
+  <li><a href="#sec1">1. 整体架构</a></li>
+  <li><a href="#sec2">2. 子模块拆解</a></li>
+  <li><a href="#sec4">4. 参考文献</a></li>
+</ul>
+
+<details open id="sec0"><summary>0. 模型介绍</summary>
+  <h3>0.1 功能定位</h3>
+  <p>OpenPi 是 Physical Intelligence 团队推出的面向机器人控制领域的具身大模型（Vision-Language-Action, VLA）。其最新主力模型 <b>π₀.₅ (pi05)</b> 是一款基于 Flow-matching（流匹配，扩散模型的一种先进变体）的动作生成 VLA 模型。输入多路 RGB 摄像镜头图像（如 Base 主视角、Left/Right 双手腕视角）以及自然语言任务指令、当前机器人状态（State），输出连续的、多维度的未来动作序列（Actions trajectory）。这一架构让机器人能够自适应环境干扰，实现高度灵活和鲁棒的闭环操作控制。</p>
+
+  <h3>0.2 系统核心参数细分</h3>
+
+  <details open><summary>0.2.1 业务参数与应用层设定（通常根据数据库、具体任务或人为设定）</summary>
+    <table>
+      <tr><th>参数</th><th>Libero典型值</th><th>Aloha典型值</th><th>Droid典型值</th><th>含义与垂域应用说明</th></tr>
+      <tr><td>动作控制维度 (action_dim)</td><td>7</td><td>14</td><td>7</td><td>机器人动作的输出自由度。Libero对应 6自由度姿态+1夹爪；Aloha对应双臂14自由度；Droid对应单臂7自由度。</td></tr>
+      <tr><td>动作生成地平线 (action_horizon)</td><td>10</td><td>50</td><td>16</td><td>模型在前向前向传播中，一次性生成的未来动作轨迹步数。</td></tr>
+      <tr><td>离散状态输入 (discrete_state_input)</td><td>True (pi05)</td><td>True (pi05)</td><td>True (pi05)</td><td>控制状态是否序列化作为离散的语言 token 输入。在 pi05 中默认开启。</td></tr>
+      <tr><td>默认指令 (default_prompt)</td><td>"do something"</td><td>"do something"</td><td>"do something"</td><td>在机器人操作环境未给出具体任务指令时的回退机制文本。</td></tr>
+      <tr><td>控制与执行频率 (Control Rate)</td><td>10 Hz - 50 Hz</td><td>20 Hz - 50 Hz</td><td>15 Hz</td><td>机器人底层的物理执行频率。<b>具身智能垂域核心：</b>由于动作预测时间需要完全掩盖物理执行延迟，因此推断延迟必须控制在 100ms（对 10Hz）到 20ms（对 50Hz）以内，极度考验芯片的低延迟流式计算能力。</td></tr>
+    </table>
+  </details>
+
+  <details open><summary>0.2.2 模型参数（模型架构本身固定不变的参数）</summary>
+    <table>
+      <tr><th>参数</th><th>值</th><th>说明/来源</th></tr>
+      <tr><td>PaliGemma骨干选择 (paligemma_variant)</td><td><code>gemma_2b</code> (2.6B params)</td><td>PaliGemma 作为核心 Vision-Language 前缀特征生成器的默认底层权重结构。</td></tr>
+      <tr><td>动作专家骨干选择 (action_expert_variant)</td><td><code>gemma_300m</code> (311M params)</td><td>动作专家层用于动作后缀去噪生成的默认底层权重。</td></tr>
+      <tr><td>混合精度数据类型 (dtype)</td><td><code>bfloat16</code></td><td>为了匹配 Gemma 2B 自身的稳定性，主计算采用 bfloat16。而在 VLM 视觉 Patch 等算子中则固定保持 float32。</td></tr>
+      <tr><td>流匹配前向去噪步数 (num_steps)</td><td>10</td><td>推理时进行 Euler 积分采样的流匹配步数，通过 10 次前向循环迭代生成动作轨迹。</td></tr>
+    </table>
+  </details>
+
+  <details open><summary>0.2.3 子模块级架构配置参数（各子模型内部超参数）</summary>
+    <table>
+      <tr><th>子模块</th><th>超参数</th><th>典型数值</th><th>设计目的与说明</th></tr>
+      <tr><td rowspan="4"><b>SigLIP (Vision Tower)</b></td><td>输入分辨率</td><td>224 × 224</td><td>预处理尺寸，通过 resize_with_pad 进行等比例裁剪。</td></tr>
+      <tr><td>Patch 划分维度</td><td>14 × 14</td><td>每个图像块的空间宽度，共生成 256 个 patch token（224/14 = 16 ➔ 16 × 16 = 256）。</td></tr>
+      <tr><td>隐藏层维度 (width)</td><td>1152</td><td>SigLIP 视觉隐藏空间维度（So400m 规格）。</td></tr>
+      <tr><td>模型堆叠深度 (depth)</td><td>27 层</td><td>ViT 架构中 Multihead Self-Attention + MLP 块堆叠次数。</td></tr>
+      <tr><td rowspan="6"><b>PaliGemma (Text-config)</b></td><td>隐藏层维度 (width)</td><td>2048</td><td>PaliGemma C_prefix 隐空间特征向量长度。</td></tr>
+      <tr><td>模型堆叠深度 (depth)</td><td>18 层</td><td>共注意力（Co-Attention）处理的最大层数。</td></tr>
+      <tr><td>隐藏层激活函数</td><td>gelu_pytorch_tanh</td><td>Gemma 专用的 GeLU 逼近形式激活函数。</td></tr>
+      <tr><td>注意力机制多头数 (num_heads)</td><td>8</td><td>Query 投影对应的多头自注意力头数。</td></tr>
+      <tr><td>K/V 投影头数 (num_kv_heads)</td><td>1</td><td>GQA（Grouped Query Attention）头数，极大节省 K/V Cache 的硬件访存。</td></tr>
+      <tr><td>单头隐藏维度 (head_dim)</td><td>256</td><td>单注意力头子空间维度（8 × 256 = 2048）。</td></tr>
+      <tr><td rowspan="6"><b>Action Expert (Gemma-300M)</b></td><td>隐藏层维度 (width)</td><td>1024</td><td>动作专家 C_suffix 隐空间向量长度。</td></tr>
+      <tr><td>模型堆叠深度 (depth)</td><td>18 层</td><td>完全对齐 PaliGemma 层数，以便合并计算。</td></tr>
+      <tr><td>注意力机制多头数 (num_heads)</td><td>8</td><td>动作序列注意力头数。</td></tr>
+      <tr><td>K/V 投影头数 (num_kv_heads)</td><td>1</td><td>同为 GQA 1 组，以对齐前缀在 Eager-Attention 中的连接。</td></tr>
+      <tr><td>单头隐藏维度 (head_dim)</td><td>256</td><td>单头注意力宽度，必须完全对齐 PaliGemma（8 × 256 = 2048，专家级在 FFN 时才投射至 1024 维度）。</td></tr>
+      <tr><td>MLP 隐藏宽度 (mlp_dim)</td><td>4096</td><td>SwiGLU FFN 瓶颈映射的最宽层（d_model_ae ➔ 4 × d_model_ae）。</td></tr>
+    </table>
+  </details>
+
+  <h3>0.3 输入规格规格细化</h3>
+  <table>
+    <thead>
+      <tr><th>输入标记名称</th><th>张量规格格式 [dims] (类型)</th><th>实际运行序列长度 (Sequence Length)</th><th>解释</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>observation/image</code></td><td>[B, 3, 224, 224] (uint8 ➔ float32)</td><td>L_img = 256 / 768 (若外接 3 路摄像头)</td><td>原始摄像头 RGB 信号，经归一化到 [-1, 1] 空间，后通过 SigLIP ViT 进行特征提取。</td></tr>
+      <tr><td><code>observation/state</code></td><td>[B, action_dim] (float32)</td><td>1</td><td>机器人当前的本体感觉姿态、夹爪开合度数据。在 π₀.₅ 中状态被转换为离散 text token。</td></tr>
+      <tr><td><code>prompt (instruction)</code></td><td>[B, max_token_len] (int32)</td><td>L_text = 200 (pi05) / 48 (pi0) (在 Thor 部署中 padding 统一到 208)</td><td>由 tokenizer 转换出的指令标记。</td></tr>
+      <tr><td><code>noisy_actions (x_t)</code></td><td>[B, action_horizon, action_dim] (float32)</td><td>L_action = 10 (Libero) / 50 (Aloha)</td><td>混入带噪扩散状态的预测动作序列。</td></tr>
+      <tr><td><code>timestep (t)</code></td><td>[B] (float32)</td><td>1 (Scalar)</td><td>流匹配扩散去噪的时间步参数。</td></tr>
+    </tbody>
+  </table>
+</details>
+
+<details open id="sec1"><summary>1. 整体架构</summary>
+  <p>OpenPi (π₀) 采用了一种创新的<b>“双骨干、共自注意力（Co-Attention）通道”</b>结构。它并不是简单地将图像与文本输入拼接再喂入 Transformer。其由 <code>PaliGemma</code> 基础 VLM 和 <code>Gemma-300M</code> 动作专家组合。输入数据流（前缀 Prefix）通过基础模型的 Self-Attention，而动作序列（后缀 Suffix）则通过动作专家的 Self-Attention。在每一层 Transformer Block 中，Prefix 和 Suffix 的 QKV 张量拼接到一起，统一运行同一个 Eager Multihead Attention 算子。这样既保持了 Prefix 多模态表示的稳定（PaliGemma 权重），又让动作序列能够无缝学习和对齐 VLM 的多维意图。</p>
+
+  <div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    subgraph INPUTS [输入阶段]
+      IMG["camera_images (B, 3, H, W)"]
+      TXT["text_prompt (B, T_text)"]
+      STATE["robot_state (B, action_dim)"]
+      XT["noisy_action x_t (B, T_act, A)"]
+      TIME["timestep t (B, )"]
+    end
+
+    subgraph PREFIX_EMB [1. 前缀表示生成 Prefix]
+      SIGLIP["SigLIP Vision Tower<br>So400m/14"]
+      V_PROJ["Linear Projector<br>dim to 2048"]
+      L_EMB["Gemma Text Embedder<br>Vocab to 2048"]
+    end
+
+    subgraph SUFFIX_EMB [2. 后缀动作嵌入 Suffix]
+      S_PROJ["State Projector dim to 1024"]
+      A_PROJ["Action In Projector dim to 1024"]
+      TIME_SIN["Sinusoidal PosEmb<br>1D PosEmb to 1024"]
+      TIME_MLP["Time MLP adaRMS Cond<br>1024 to 1024"]
+    end
+
+    subgraph CO_TRANS [3. 双骨干共自注意力层 PaliGemmaWithExpert Block]
+      subgraph LAYER [Transformer Layer l]
+        LN_PRE["Input LayerNorm Prefix"]
+        LN_SUF["adaRMSNorm Suffix"]
+        QKV_CONCAT["QKV Concatenation & RoPE"]
+        EAGER_ATT["Eager Co-Attention"]
+        QKV_SPLIT["Split Prefix / Suffix Output"]
+        FFN_PRE["PaliGemma FFN<br>width=2048, mlp=16384"]
+        FFN_SUF["Action Expert FFN<br>width=1024, mlp=4096"]
+      end
+    end
+
+    subgraph OUT [4. 动作轨迹输出]
+      OUT_PROJ["Action Out Projector 1024 to action_dim"]
+      VT["drift velocity v_t (B, T_act, A)"]
+    end
+
+    %% Prefix Dataflow
+    IMG --> SIGLIP
+    SIGLIP --> V_PROJ
+    V_PROJ -->|Img Tokens| LN_PRE
+    TXT --> L_EMB
+    L_EMB -->|Text Tokens| LN_PRE
+    
+    %% Suffix Dataflow
+    STATE --> S_PROJ
+    S_PROJ -->|State Token| LN_SUF
+    XT --> A_PROJ
+    A_PROJ -->|Action Tokens| LN_SUF
+    TIME --> TIME_SIN
+    TIME_SIN --> TIME_MLP
+    TIME_MLP -->|adarms_cond| LN_SUF
+
+    %% Layer Processing
+    LN_PRE --> QKV_CONCAT
+    LN_SUF --> QKV_CONCAT
+    QKV_CONCAT --> EAGER_ATT
+    EAGER_ATT --> QKV_SPLIT
+    QKV_SPLIT -->|Prefix Part| FFN_PRE
+    QKV_SPLIT -->|Suffix Part| FFN_SUF
+
+    %% Output
+    FFN_SUF -->|Final Suffix Out| OUT_PROJ
+    OUT_PROJ --> VT
+
+    class SIGLIP core;
+    class EAGER_ATT core;
+    class FFN_PRE core;
+    class FFN_SUF core;
+    class V_PROJ key;
+    class L_EMB key;
+    class S_PROJ key;
+    class A_PROJ key;
+    class TIME_MLP key;
+    class LN_SUF key;
+    class OUT_PROJ key;
+    class IMG aux;
+    class TXT aux;
+    class STATE aux;
+    class XT aux;
+    class TIME aux;
+    class TIME_SIN aux;
+    class LN_PRE aux;
+    class QKV_CONCAT aux;
+    class QKV_SPLIT aux;
+    class VT aux;
+  </div>
+  <div class="diag-cap">图 1：OpenPi (π₀ / π₀.₅) 整体数据流与 Co-Attention 共享架构示意图。</div>
+
+  <h3>1.1 子模块连接与关系</h3>
+  <ul>
+    <li><a href="#sec2-1">2.1 SigLIP Vision Tower & Projector</a>：负责对机器人多路摄像头图像进行 Patch 分解与特征降维。每个 224x224 图像生成 256 个图像 Token。</li>
+    <li><a href="#sec2-2">2.2 前缀与后缀嵌入层 (Prefix & Suffix Embedder)</a>：生成多模态统一表示。Prefix 合并图像与文本标记；Suffix 合并当前状态、带噪动作与扩散步数，并建立特定的因果注意力关系。</li>
+    <li><a href="#sec2-3">2.3 双骨干共自注意力层 (PaliGemmaWithExpert Block)</a>：包含 18 层双路并行的 Transformer Block。在内部，两路输入通过各自对应的 LayerNorm，但通过融合 QKV 矩阵进行联合注意力交互（Co-Attention）。在 π₀.₅ 中，通过 adaRMSNorm 实时注入时变去噪时间调制参数。</li>
+    <li><a href="#sec2-4">2.4 动作投影输出层 (Action Out Projector)</a>：接收最后的 Suffix 状态输出，通过 Linear 层投影至 <code>action_dim</code>，代表流匹配中的连续变化漂移速度 <code>v_t</code>。</li>
+  </ul>
+
+  <h3>1.2 全局规格表</h3>
+  <table>
+    <tr><th>维度符号</th><th>形参表示</th><th>Libero 配置 (pi05_libero) 典型值</th><th>说明</th></tr>
+    <tr><td>Batch Size</td><td>B</td><td>1 (推理) / Batch Size (训练)</td><td>单批次样本大小</td></tr>
+    <tr><td>Action Dim</td><td>A</td><td>7</td><td>机器人动作的自由度（动作向量宽度）</td></tr>
+    <tr><td>Action Horizon</td><td>T_act</td><td>10</td><td>未来动作序列的长度（动作时间维/去噪序列长度）</td></tr>
+    <tr><td>Image Token Length</td><td>L_img</td><td>256 / 768 (若启用 3 个摄像头)</td><td>每一路图像序列对应的标记数量（224/14 = 16 ➔ 16 × 16 = 256）</td></tr>
+    <tr><td>Text Token Length</td><td>T_text</td><td>208</td><td>输入文本 Prompt padding 后的有效序列长度</td></tr>
+    <tr><td>Prefix Hidden Dim</td><td>C_prefix</td><td>2048</td><td>PaliGemma 2B 多模态隐藏特征维度（前缀隐层维度）</td></tr>
+    <tr><td>Suffix Hidden Dim</td><td>C_suffix</td><td>1024</td><td>动作专家 Gemma-300M 的隐藏特征维度（后缀隐层维度）</td></tr>
+    <tr><td>Transformer Block Layers</td><td>depth</td><td>18</td><td>Transformer 堆叠层数</td></tr>
+    <tr><td>Self-Attention Head Count</td><td>num_heads</td><td>8</td><td>Query 投影注意力的头数</td></tr>
+    <tr><td>Grouped-Query Attention KV Heads</td><td>num_kv_heads</td><td>1</td><td>K/V 投影注意力的头数（使用 GQA 机制节省带宽）</td></tr>
+    <tr><td>Attention Head Dim</td><td>head_dim</td><td>256</td><td>每个注意力头对应的基本子维度</td></tr>
+    <tr><td>Total Prefix Tokens</td><td>L_pre</td><td>L_img + T_text = 976</td><td>前缀序列总长度（若为三路摄像头 768 + 208 = 976）</td></tr>
+    <tr><td>Total Suffix Tokens</td><td>L_suf</td><td>L_state + T_act = 11</td><td>后缀序列总长度（1 个 State Token + T_act 动作 Token = 11）</td></tr>
+    <tr><td>Total Sequence Tokens</td><td>L_all</td><td>L_pre + L_suf = 987</td><td>拼接口共注意力层的最终总标记数序列维度（976 + 11 = 987）</td></tr>
+  </table>
+</details>
+
+<details open id="sec2"><summary>2. 子模块拆解</summary>
+
+  <!-- 2.1 Vision Tower -->
+  <details open id="sec2-1"><summary>2.1 SigLIP Vision Tower (ViT) 详解</summary>
+    <p><b>功能说明：</b> 负责对多摄像头的高清 RGB 图像提取高频视觉表征，该部分为标准 27 层的 ViT (So400m/14) 经典视觉语言骨干前置，每一帧输出 [B, L_img, 1152] 的视觉隐空间向量。本节详细展示 ViT Block 内部前向计算步骤，包括 Self-Attention 的 QKV 投影参数变换、Softmax、FFN MLP 算子细节。</p>
+    
+    <pre class="pseudocode"># SigLIP Block l 的计算伪代码
+def siglip_block_forward(x_in):
+    # x_in: [B, L_img, 1152] (L_img=256)
+    # 1. LayerNorm 归一化
+    x_norm = layernorm(x_in) 
+    
+    # 2. Multi-Head Dot-Product Attention (MHSA)
+    # 视觉为 16 头，head_dim = 1152 / 16 = 72
+    q = linear_q(x_norm).view(B, L_img, 16, 72).transpose(1, 2) # [B, 16, L_img, 72]
+    k = linear_k(x_norm).view(B, L_img, 16, 72).transpose(1, 2) # [B, 16, L_img, 72]
+    v = linear_v(x_norm).view(B, L_img, 16, 72).transpose(1, 2) # [B, 16, L_img, 72]
+    
+    # Attention Score & Softmax
+    scores = (q @ k.transpose(-2, -1)) / sqrt(72) # [B, 16, L_img, L_img]
+    attn_weights = softmax(scores, dim=-1)
+    context = (attn_weights @ v).transpose(1, 2).reshape(B, L_img, 1152)
+    
+    x_attn = linear_out(context) # [B, L_img, 1152]
+    x_res1 = x_in + x_attn # 第一残差连接
+    
+    # 3. MLP Block (FFN)
+    x_norm2 = layernorm(x_res1)
+    h_mlp = gelu(linear_mlp_up(x_norm2)) # 向上映射到 4304 维度 -> [B, L_img, 4304]
+    y_mlp = linear_mlp_down(h_mlp)       # 向下映射回 1152 -> [B, L_img, 1152]
+    
+    x_out = x_res1 + y_mlp # 第二残差连接
+    return x_out</pre>
+    
+    <div class="mermaid">
+flowchart TD
+      X["x_in: [B, L_img, 1152]"] --> LN1["LayerNorm (1152)"]
+      LN1 --> MHSA["Multi-Head Self Attention (16 heads)"]
+      MHSA --> ADD1["Add & Residual Connection"]
+      X --> ADD1
+      ADD1 --> LN2["LayerNorm (1152)"]
+      LN2 --> MLP["MLP Block (1152 -> 4304 -> 1152)"]
+      MLP --> ADD2["Add & Residual Connection"]
+      ADD1 --> ADD2
+      ADD2 --> Y["x_out: [B, L_img, 1152]"]
+    </div>
+    
+    <p class="code-path">代码路径：<code>src/openpi/models/siglip.py:75-101</code> (Encoder1DBlock) · <code>src/openpi/models/siglip.py:53-73</code> (MlpBlock)</p>
+    
+    <details><summary>关键算法步骤 · 1. Input LayerNorm</summary>
+      <table>
+        <tr><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>层参数含义</th><th>计算步骤说明</th></tr>
+        <tr><td>x_in: [B, L_img, 1152]</td><td>x_norm: [B, L_img, 1152]</td><td>scale: [1152], bias: [1152]</td><td>在隐藏特征的最后一维计算均值与方差进行标准化：y = (x - mean) / sqrt(var + 1e-6) * scale + bias</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 2. Q/K/V Head Projections & MHSA</summary>
+      <table>
+        <tr><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>层参数与维度说明</th><th>计算步骤说明</th></tr>
+        <tr><td>x_norm: [B, L_img, 1152]</td><td>q, k, v: [B, 16, L_img, 72]</td><td>W_q, W_k, W_v: [1152, 1152] (1152 投影至 16*72 隐藏层)</td><td>通过 3 个 Dense 层将 1152 的融合隐藏状态映射为 16 个独立的自注意力头特征子集。</td></tr>
+        <tr><td>q, k: [B, 16, L_img, 72]</td><td>scores: [B, 16, L_img, L_img]</td><td>无参数，纯矩阵乘法</td><td>计算 Q K 相似性点积打分矩阵：scores = (q @ k.T) / sqrt(72)</td></tr>
+        <tr><td>scores: [B, 16, L_img, L_img]</td><td>weights: [B, 16, L_img, L_img]</td><td>无参数</td><td>在最后一维应用 Softmax 函数归一化相似性权重。</td></tr>
+        <tr><td>weights & v</td><td>context: [B, L_img, 1152]</td><td>W_out: [1152, 1152]</td><td>对 V 特征进行加权汇聚，随后通过线性输出层 W_out 融合多头信息。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 3. MLP Feed-Forward (FFN)</summary>
+      <table>
+        <tr><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>层参数与维度说明</th><th>计算步骤说明</th></tr>
+        <tr><td>x_norm2: [B, L_img, 1152]</td><td>h_mlp: [B, L_img, 4304]</td><td>W_up: [1152, 4304], b_up: [4304] (映射扩展 1152 ➔ 4304 瓶颈层)</td><td>第一层映射放大：h = GeLU(x @ W_up + b_up)</td></tr>
+        <tr><td>h_mlp: [B, L_img, 4304]</td><td>y_mlp: [B, L_img, 1152]</td><td>W_down: [4304, 1152], b_down: [1152] (向下压回 4304 ➔ 1152 维度)</td><td>第二层映射压缩回原始维度，用于之后的残差相加：y = h @ W_down + b_down</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <!-- 2.2 Embedder -->
+  <details open id="sec2-2"><summary>2.2 前缀与后缀嵌入层 (Prefix & Suffix Embedder)</summary>
+    <p><b>功能说明：</b> 生成并拼接最终输入 Transformer 的 Prefix（前缀多模态）和 Suffix（后缀动作序列）特征。Prefix 包含 SigLIP 提出来的 3x256=768 个图像 Token 和 208 个文本 Prompt Token。Suffix 包含 1 个 State Token 和 <code>action_horizon</code> 个带噪动作 Token。此外，还会在这里使用时域的正弦位置编码处理扩散步数 <code>t</code>。</p>
+    
+    <pre class="pseudocode">def embed_prefix(self, images, img_masks, lang_tokens, lang_masks):
+    # images: list of cameras, e.g., 3 * [B, 3, 224, 224]
+    embs = []
+    for img, mask in zip(images, img_masks):
+        img_emb = self.embed_image(img) # [B, L_img, 2048]
+        embs.append(img_emb)
+    lang_emb = self.embed_language_tokens(lang_tokens) * sqrt(2048) # [B, T_text, 2048]
+    embs.append(lang_emb)
+    return cat(embs, dim=1), pad_masks, att_masks # -> [B, L_pre, 2048]
+
+def embed_suffix(self, state, noisy_actions, timestep):
+    # state: [B, A], noisy_actions: [B, T_act, A], timestep: [B]
+    time_emb = sinusoidal_pos_embedding(timestep, dim=1024) # [B, 1024]
+    if self.pi05:
+        # adaRMSNorm path:
+        adarms_cond = silu(time_mlp_out(silu(time_mlp_in(time_emb)))) # [B, 1024]
+        action_emb = action_in_proj(noisy_actions) # [B, T_act, 1024]
+        return action_emb, ..., adarms_cond # -> [B, L_suf, 1024] (L_suf = T_act)
+    else:
+        # pi0 MLP mix path:
+        state_emb = state_proj(state) # [B, 1, 1024] (L_state = 1)
+        action_emb = action_in_proj(noisy_actions) # [B, T_act, 1024]
+        action_time_emb = cat([action_emb, repeat(time_emb)], dim=2) # [B, T_act, 2048]
+        action_time_emb = mlp_out(silu(mlp_in(action_time_emb))) # [B, T_act, 1024]
+        return cat([state_emb, action_time_emb], dim=1), ..., None # -> [B, L_suf, 1024] (L_suf = 1 + T_act)</pre>
+
+    <div class="mermaid">flowchart TD
+      subgraph PREFIX [Prefix embedding]
+        I_TOKS["images: 3 x [B, 224, 224, 3]"] -->|SigLIP| I_EMB["img_embs: [B, 3*L_img, 2048]"]
+        L_TOKS["lang_tokens: [B, T_text]"] -->|Embed| L_EMB["lang_embs: [B, T_text, 2048]"]
+        I_EMB --> CONCAT_P["Concat Prefix"]
+        L_EMB --> CONCAT_P
+        CONCAT_P --> P_OUT["prefix_embs: [B, L_pre, 2048]"]
+      end
+
+      subgraph SUFFIX [Suffix embedding]
+        T_IN["timestep: [B]"] -->|Sincos PosEmb| T_EMB["time_emb: [B, 1024]"]
+        T_EMB -->|MLP| T_COND["adarms_cond: [B, 1024]"]
+        A_IN["noisy_actions: [B, T_act, A]"] -->|Linear| A_EMB["action_emb: [B, T_act, 1024]"]
+        A_EMB --> CONCAT_S["Concat Suffix"]
+        CONCAT_S --> S_OUT["suffix_embs: [B, L_suf, 1024]"]
+      end
+    </div>
+    
+    <p class="code-path">代码路径：<code>src/openpi/models_pytorch/pi0_pytorch.py:187-236</code> (embed_prefix) · <code>src/openpi/models_pytorch/pi0_pytorch.py:238-316</code> (embed_suffix)</p>
+
+    <details><summary>关键算法步骤 · 1. Prefix Image & Language Concat</summary>
+      <table>
+        <tr><th>特征模块</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>维度物理含义</th><th>详细步骤与序列长度对齐</th></tr>
+        <tr><td>多摄像头图像嵌入</td><td>images: 3 × [B, 3, 224, 224]</td><td>img_embs: [B, 3*L_img, 2048]</td><td>3路图，L_img=256 ➔ 3*L_img = 768 标记</td><td>每一路图像均由独立经过 SigLIP (224x224x3 ➔ 256x1152) 并经 Linear Projector 投射至 2048 通道，最终沿 sequence 维(dim 1) 连接。</td></tr>
+        <tr><td>自然语言嵌入</td><td>lang_tokens: [B, T_text]</td><td>lang_embs: [B, T_text, 2048]</td><td>T_text = 208 文本标记长度</td><td>通过 PaliGemma 内置 Embedder 提取其文本嵌入向量。</td></tr>
+        <tr><td>前缀总拼接 (Prefix)</td><td>img_embs + lang_embs</td><td>prefix_embs: [B, L_pre, 2048]</td><td>L_pre = 3*L_img + T_text = 976</td><td>将图像和语言特征沿标记 sequence 维度直接相接，组成共注意力机制的前端输入。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 2. Suffix State & Action Concat (以 π₀ 典型路径为例)</summary>
+      <table>
+        <tr><th>特征模块</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>维度物理含义</th><th>详细步骤与时间/序列长度对齐</th></tr>
+        <tr><td>机器人状态嵌入</td><td>state: [B, A]</td><td>state_emb: [B, 1, 1024]</td><td>L_state = 1 动作专家状态标记</td><td>利用 Linear <code>state_proj</code> 层将机器人关节状态投射到 1024 的专家隐藏特征维度。</td></tr>
+        <tr><td>带噪动作嵌入</td><td>noisy_actions: [B, T_act, A]</td><td>action_emb: [B, T_act, 1024]</td><td>T_act = 10 (或50) 动作时间步地平线</td><td>利用 <code>action_in_proj</code> 将多步动作轨迹向量投射至 1024 通道特征中。</td></tr>
+        <tr><td>后缀总拼接 (Suffix)</td><td>state_emb + action_emb</td><td>suffix_embs: [B, L_suf, 1024]</td><td>L_suf = 1 + T_act = 11</td><td>将状态嵌入与带有时变扩散时间信息的动作序列直接拼合成共注意力的后端动作专家输入。</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <!-- 2.3 Double Backbone & Co-Attention -->
+  <details open id="sec2-3"><summary>2.3 双骨干共自注意力层 (PaliGemmaWithExpert Block) 详解</summary>
+    <p><b>功能说明：</b> OpenPi 创新的计算核心。将宽为 2048 维的前缀序列（图像、文本，总长 L_pre）和宽为 1024 维的动作、状态序列（总长 L_suf）在 18 层共注意力层中联合计算。两路输入独立进 Input LayerNorm 投影，生成 QKV 张量。随后拼接进入统一的自注意力矩阵乘计算，最后在输出后切分回原来的宽度，进入各自的 SwiGLU 瓶颈 FFN 模块。</p>
+
+    <div class="formula">
+      <p><b>联合共注意力机制公式：</b></p>
+      <code>Q_joint = Concat(Q_prefix, Q_suffix)</code> ∈ [B, 8, L_all, 256] <br>
+      <code>K_joint = Concat(K_prefix, K_suffix)</code> ∈ [B, 1, L_all, 256] <br>
+      <code>V_joint = Concat(V_prefix, V_suffix)</code> ∈ [B, 1, L_all, 256] <br>
+      <code>Attention_logits = (Q_joint @ K_joint^T) / sqrt(256) + Mask_4D</code> ∈ [B, 8, L_all, L_all] <br>
+      <code>Attn_prob = Softmax(Attention_logits, dim=-1)</code> <br>
+      <code>Output_joint = Attn_prob @ V_joint</code> ∈ [B, 8, L_all, 256] ➔ [B, L_all, 2048]
+    </div>
+
+    <pre class="pseudocode"># Co-Attention Layer-l 前向计算过程
+def co_attention_layer_forward(prefix_in, suffix_in, mask_4d, pos_ids, adarms_cond_l):
+    # prefix_in: [B, L_pre, 2048], suffix_in: [B, L_suf, 1024]
+    
+    # 1. 独立输入归一化
+    norm_pre, _ = layer.prefix_input_layernorm(prefix_in) # -> [B, L_pre, 2048]
+    norm_suf, gate_suf = layer.suffix_input_layernorm(suffix_in, cond=adarms_cond_l) # adaRMSNorm -> [B, L_suf, 1024]
+    
+    # 2. QKV 映射投射
+    q_pre = pg_q_proj(norm_pre).view(B, L_pre, 8, 256).transpose(1, 2) # [B, 8, L_pre, 256]
+    k_pre = pg_k_proj(norm_pre).view(B, L_pre, 1, 256).transpose(1, 2) # [B, 1, L_pre, 256]
+    v_pre = pg_v_proj(norm_pre).view(B, L_pre, 1, 256).transpose(1, 2) # [B, 1, L_pre, 256]
+    
+    # 动作专家 (通过 1024 -> 2048/256 的投影对齐 QKV 隐藏维度)
+    q_suf = ae_q_proj(norm_suf).view(B, L_suf, 8, 256).transpose(1, 2) # [B, 8, L_suf, 256]
+    k_suf = ae_k_proj(norm_suf).view(B, L_suf, 1, 256).transpose(1, 2) # [B, 1, L_suf, 256]
+    v_suf = ae_v_proj(norm_suf).view(B, L_suf, 1, 256).transpose(1, 2) # [B, 1, L_suf, 256]
+    
+    # 3. 联合拼接（Sequence 维度连接：L_all = L_pre + L_suf）
+    Q = cat([q_pre, q_suf], dim=2) # [B, 8, L_all, 256]
+    K = cat([k_pre, k_suf], dim=2) # [B, 1, L_all, 256]
+    V = cat([v_pre, v_suf], dim=2) # [B, 1, L_all, 256]
+    
+    # 4. RoPE 位置编码
+    cos, sin = pg_rotary_emb(Q, pos_ids)
+    Q, K = apply_rotary_pos_emb(Q, K, cos, sin)
+    
+    # 5. Eager 共自注意力矩阵运算
+    K_gqa = repeat_kv_heads_to_8(K) # GQA 机制，扩展到 8 头 [B, 8, L_all, 256]
+    V_gqa = repeat_kv_heads_to_8(V)
+    
+    scores = (Q @ K_gqa.transpose(-2, -1)) / 16.0 # 16.0 = sqrt(256) -> [B, 8, L_all, L_all]
+    scores_masked = scores + mask_4d # 融入阻止前缀看到后缀动作的 4D 掩码
+    probs = softmax(scores_masked, dim=-1)
+    
+    attn_out = (probs @ V_gqa).transpose(1, 2).reshape(B, L_all, 2048) # [B, L_all, 2048]
+    
+    # 6. 切分输出序列并经过 FFN
+    prefix_attn = attn_out[:, :L_pre] # [B, L_pre, 2048]
+    suffix_attn = attn_out[:, L_pre:] # [B, L_suf, 2048]
+    
+    # 独立 FFN (前缀隐藏为 2048 ➔ SwiGLU MLP ➔ 2048；后缀隐藏为 1024 ➔ 投影 FFN ➔ 1024)
+    # 包含 Gated Residual 第一、第二残差累加
+    ...
+    return prefix_out, suffix_out</pre>
+
+    <div class="mermaid">flowchart TD
+      subgraph LAYER_L [PaliGemmaWithExpert Layer l]
+        direction TB
+        HS_PRE["prefix_hidden: [B, L_pre, 2048]"] --> LN_P["Input LayerNorm Regular"]
+        HS_SUF["suffix_hidden: [B, L_suf, 1024]"] --> LN_S["Input LayerNorm adaRMSNorm"]
+        LN_P --> Q_P["q_proj: [2048, 2048]"]
+        LN_P --> K_P["k_proj: [2048, 256]"]
+        LN_P --> V_P["v_proj: [2048, 256]"]
+        LN_S --> Q_S["q_proj: [1024, 2048]"]
+        LN_S --> K_S["k_proj: [1024, 256]"]
+        LN_S --> V_S["v_proj: [1024, 256]"]
+        
+        Q_P --> Q_CAT["Q_joint: [B, 8, L_all, 256]"]
+        Q_S --> Q_CAT
+        K_P --> K_CAT["K_joint: [B, 1, L_all, 256]"]
+        K_S --> K_CAT
+        V_P --> V_CAT["V_joint: [B, 1, L_all, 256]"]
+        V_S --> V_CAT
+        
+        Q_CAT --> ROPE["Rotary Position Embedding RoPE"]
+        K_CAT --> ROPE
+        ROPE --> ATT["Eager Attention (QK^T V)"]
+        V_CAT --> ATT
+        
+        ATT --> SPLIT["Split Output Sequence"]
+        SPLIT -->|prefix_part| O_P["o_proj: [2048, 2048]"]
+        SPLIT -->|suffix_part| O_S["o_proj: [2048, 1024]"]
+        
+        O_P --> RES_P["Add Residual and PostLN"]
+        RES_P --> FFN_P["PaliGemma FFN<br>Gate-Up Proj + Down Proj"]
+        FFN_P --> RES_P2["prefix_out: [B, L_pre, 2048]"]
+        
+        O_S --> RES_S["Add Residual and PostLN adaRMS"]
+        RES_S --> FFN_S["Action Expert FFN<br>Gate-Up Proj + Down Proj"]
+        FFN_S --> RES_S2["suffix_out: [B, L_suf, 1024]"]
+      end
+    </div>
+
+    <p class="code-path">代码路径：<code>src/openpi/models_pytorch/gemma_pytorch.py:157-237</code> (PaliGemmaWithExpertModel.forward -> compute_layer_complete)</p>
+
+    <details><summary>关键算法步骤 · 1. Input LayerNorm / adaRMSNorm 细节</summary>
+      <table>
+        <tr><th>计算流位置</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>参数含义及矩阵大小</th><th>计算细节与物理含义说明</th></tr>
+        <tr><td>Prefix LayerNorm</td><td>prefix_in: [B, L_pre, 2048]</td><td>norm_pre: [B, L_pre, 2048]</td><td>scale: [2048]</td><td>标准 RMS 归一化。稳定多模态表示。</td></tr>
+        <tr><td>Suffix adaRMSNorm</td><td>suffix_in: [B, L_suf, 1024]</td><td>norm_suf: [B, L_suf, 1024]</td><td>dense_weight: [1024, 3072] (3 × d_model_ae)</td><td>利用扩散步数 adarms_cond [B, 1024] 对隐藏特征进行缩放平移。调制公式：<code>modulation = cond @ dense_weight</code>; 分割为 scale、shift、gate 三部分；归一化后 y = x_norm * (1 + scale) + shift。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 2. Multi-Backbone Q/K/V Dense Projections 细节</summary>
+      <table>
+        <tr><th>核心投影层</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>权重及偏置尺寸 (Shape)</th><th>计算机理</th></tr>
+        <tr><td>PaliGemma q_proj</td><td>norm_pre: [B, L_pre, 2048]</td><td>q_pre: [B, 8, L_pre, 256]</td><td>W_q: [2048, 2048] (即 W_q 映射输入2048 ➔ 头数8*头宽256 空间)</td><td>将 VLM 输入的前置多模态序列，沿隐藏维度映射并分解为 8 个自注意力多头子特征。</td></tr>
+        <tr><td>PaliGemma k/v_proj</td><td>norm_pre: [B, L_pre, 2048]</td><td>k_pre, v_pre: [B, 1, L_pre, 256]</td><td>W_k, W_v: [2048, 256] (投射至 1 组单头，对齐 GQA 模式)</td><td>使用 GQA 机制，K/V 仅投影 1 组独立头特征以削减显存数据量。</td></tr>
+        <tr><td>Action Expert q_proj</td><td>norm_suf: [B, L_suf, 1024]</td><td>q_suf: [B, 8, L_suf, 256]</td><td>W_qe: [1024, 2048] (映射1024隐藏层 ➔ 联合注意力的 8*256 空间)</td><td>动作专家隐藏层本身为 1024 通道，在此线性映射为 2048 维度（即 8 × 256），完成跨骨干自注意力序列尺度对齐。</td></tr>
+        <tr><td>Action Expert k/v_proj</td><td>norm_suf: [B, L_suf, 1024]</td><td>k_suf, v_suf: [B, 1, L_suf, 256]</td><td>W_ke, W_ve: [1024, 256] (动作状态投射至单头 K/V 对)</td><td>将动作序列和状态嵌入投影到一致对齐的单头注意力键值张量中。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 3. Attention Out Projection & MLP Feed-Forward 细节</summary>
+      <table>
+        <tr><th>计算流位置</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>参数及大小 (Shape)</th><th>算法步骤及算子设计含义</th></tr>
+        <tr><td>Prefix o_proj</td><td>prefix_attn: [B, L_pre, 2048]</td><td>out_pre: [B, L_pre, 2048]</td><td>W_o: [2048, 2048] (融合 8 头 8*256=2048 ➔ 输出 2048)</td><td>合并自注意力计算得到的加权特征，完成信息的跨头空间流动融合。</td></tr>
+        <tr><td>Suffix o_proj</td><td>suffix_attn: [B, L_suf, 2048]</td><td>out_suf: [B, L_suf, 1024]</td><td>W_oe: [2048, 1024] (联合头 2048 压回专家 1024 通道空间)</td><td>将共注意力的 2048 联合特征压回动作专家自己的 1024 特征通道中。</td></tr>
+        <tr><td>PaliGemma FFN (MLP)</td><td>norm_pre2: [B, L_pre, 2048]</td><td>y_mlp_pre: [B, L_pre, 2048]</td><td>W_gate: [2048, 16384], W_down: [16384, 2048]</td><td>SwiGLU 多层激活进行通道特征转换：y = (SiLU(x @ W_gate) * (x @ W_up)) @ W_down。</td></tr>
+        <tr><td>Action Expert FFN (MLP)</td><td>norm_suf2: [B, L_suf, 1024]</td><td>y_mlp_suf: [B, L_suf, 1024]</td><td>W_gate: [1024, 4096], W_down: [4096, 1024]</td><td>动作专家内部的 SwiGLU 多层感知，以提取和转换动作特征空间。</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <!-- 2.4 Action Out Projector -->
+  <details open id="sec2-4"><summary>2.4 动作投影输出层 (Action Out Projector)</summary>
+    <p><b>功能说明：</b> 在经历了 18 层共注意力层传递之后，提取动作专家（Suffix）末尾最后 <code>action_horizon</code>（即 T_act）个对应的隐藏层输出特征，喂入一个全连接输出层，直接回归到动作轨迹（Actions trajectory）维度，输出为机器人每一步自由度控制参数的漂移速度 <code>v_t</code>。</p>
+
+    <pre class="pseudocode">def forward_final_action(self, suffix_out):
+    # suffix_out: [B, L_suf, 1024]
+    action_tokens_out = suffix_out[:, -self.config.action_horizon :] # -> [B, T_act, 1024]
+    v_t = self.action_out_proj(action_tokens_out.float()) # -> [B, T_act, A]
+    return v_t</pre>
+
+    <div class="mermaid">flowchart TD
+      SOUT["suffix_hidden_out: [B, L_suf, 1024]"] --> SLICE["Slice Last action_horizon: [B, T_act, 1024]"]
+      SLICE --> LIN["Linear Output layer: [1024, action_dim]"]
+      LIN --> VT["drift velocity v_t: [B, T_act, A]"]
+    </div>
+
+    <p class="code-path">代码路径：<code>src/openpi/models_pytorch/pi0_pytorch.py:365-374</code> (PI0Pytorch.forward)</p>
+
+    <details><summary>关键算法步骤 · Action Out Linear</summary>
+      <table>
+        <tr><th>项</th><th>内容</th></tr>
+        <tr><td>输入</td><td>sliced_hidden: [B, T_act, 1024] (动作时间维 Slicing 结果)</td></tr>
+        <tr><td>输出</td><td>v_t (drift velocity): [B, T_act, A] (物理漂移向量序列)</td></tr>
+        <tr><td>权重参数</td><td>action_out_proj.weight: [A, 1024], action_out_proj.bias: [A]</td></tr>
+        <tr><td>精度</td><td>float32 (输出动作通过 float32 保证执行轨迹平滑且精确)</td></tr>
+      </table>
+    </details>
+  </details>
+</details>
+
+
+
+<details open id="sec4"><summary>4. 参考文献</summary>
+  <ol class="ref-list">
+    <li id="ref1">Physical Intelligence. <em>Pi0: A Cross-Platform Robot Model</em>. <a href="https://github.com/Physical-Intelligence/openpi" target="_blank">Physical Intelligence OpenPi Official Repo</a></li>
+    <li id="ref2">Physical Intelligence. <em>Introducing π₀: Our First Generalist Robot Model</em>. <a href="https://www.physicalintelligence.company/blog/pi0" target="_blank">Physical Intelligence Blog Post (Oct 2024)</a></li>
+    <li id="ref3">Jetson AI Lab. <em>OpenPi π₀.₅ on Jetson Thor Tutorial</em>. <a href="https://www.jetson-ai-lab.com/tutorials/openpi_on_thor/" target="_blank">NVIDIA Jetson AI Lab Tutorial Page</a></li>
+  </ol>
+</details>
+
+</body>
+</html>

@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MAGI-2-preview 全模态混合专家模型 架构分析</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; color: #0b2b52; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; color: #0b2b52; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; color: #0b2b52; font-weight: 600; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .code-path { font-size: 0.85em; color: #4b5563; background: #f9fafb; border-left: 3px solid #9aa0a6; padding: 6px 12px; margin: 6px 0 4px; }
+  .code-path code { background: #e8eefc; padding: 1px 4px; border-radius: 3px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+  .formula { font-family: "SF Mono", Menlo, Consolas, monospace; background: #f9fafb; border-left: 3px solid #1668dc; padding: 8px 12px; }
+  .pseudocode { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 0.88em; background: #f9fafb; border-left: 3px solid #d93025; padding: 10px 14px; overflow-x: auto; white-space: pre; }
+  /* 可折叠层级 */
+  details { border: 1px solid #e5e7eb; border-radius: 6px; margin: 10px 0; padding: 6px 12px; background: #fdfdfe; }
+  details details { border-left: 3px solid #c5cbd2; margin: 8px 0 8px 0; background: #fafbfc; }
+  details details details { border-left: 3px solid #e5e7eb; }
+  summary { cursor: pointer; font-weight: 600; color: #0b2b52; outline: none; padding: 4px 0; }
+  summary:hover { color: #1668dc; }
+  summary::before { content: "▸ "; color: #1668dc; }
+  details[open] > summary::before { content: "▾ "; }
+</style>
+</head>
+<body>
+
+<h1>MAGI-2-preview 架构分析</h1>
+<p class="subtitle">一句话摘要：超大规模全模态自适应混合专家（Multi-Head MoE）视频生成模型 · 256个稀疏路由专家 · MHC多流调制机制 · 全参考音视频无缝交互生成</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，但正文与表格均可读；各节可点击标题折叠。</p>
+
+<h2>目录</h2>
+<ul class="toc">
+  <li><a href="#sec0">0. 模型介绍</a></li>
+  <li><a href="#sec1">1. 整体架构</a></li>
+  <li><a href="#sec2">2. 子模块拆解</a></li>
+  <li><a href="#sec4">4. 参考文献</a></li>
+</ul>
+
+<details open id="sec0"><summary>0. 模型介绍</summary>
+  <h3>0.1 功能定位</h3>
+  <p>MAGI-2 是由 SandAI 团队研发的下一代超大规模<b>全模态混合专家（Multi-Head MoE）</b>音视频联合生成系统。它支持多模态输入（图像、文本、视频和音频）作为复杂 Context，生成长达 15 秒、带原生 32kHz 环绕立体声的高保真 2K 分辨率视频。其相比前代 H3 最大的核心技术创新在于引入了<b>多流层级调制（Multi-Head Co-Attention & MHC）</b>机制和高达 256 个路由通道的 **Multi-Head MoE（混合专家层）**，并对自注意力增加了 Sink Tokens，这使得该模型在推理吞吐以及长视频时空连续性上，具备了行业顶尖的运行效率和语义遵循精度。</p>
+
+  <h3>0.2 边缘与辅助组件继承沿用清单 (Metadata)</h3>
+  <div class="note">
+    <p><b>💡 边缘组件继承说明：</b> MAGI-2 在输入处理和辅助生成端无缝融合了数个业界成熟的开源多模态骨干组件，它们直接作为预/后处理级联生效：</p>
+    <ul>
+      <li><b>Text Encoder（文本编码器）</b>：完全继承自阿里 <code>Qwen2.5/3.5-32B</code> 底座。模型提取其第 40 层的输出状态，隐藏层维度 <code>text_dim = 5120</code>。未进行任何层数切割或微调，确保语言理解的鲁棒性。</li>
+      <li><b>Audio VAE（音频自编码器）</b>：沿用了 GAIR-NLP 提取的 <code>Stable Audio VAE</code>（Oobleck 架构）。采样率 32 kHz，单通道时序下采样至 40Hz 的 Latents。左右双声道在此架构中保持对称、物理独立编码与重建。</li>
+    </ul>
+  </div>
+
+  <h3>0.3 系统核心参数细分</h3>
+
+  <details open><summary>0.3.1 业务与应用层参数（配置驱动）</summary>
+    <table>
+      <tr><th>参数名</th><th>典型配置数值</th><th>垂域/业务场景说明</th></tr>
+      <tr><td>视频帧率（evaluation_config.fps）</td><td>12.5 FPS / 25.0 FPS</td><td>模型生成内部抽样和最终输出执行的视频帧率。</td></tr>
+      <tr><td>时域和空间步长比例（vae_stride）</td><td>[8, 16, 16]</td><td>VAE 在 `(T, H, W)` 方向上的物理压缩比例因子。</td></tr>
+      <tr><td>文本引导权重（video_txt_guidance_scale）</td><td>5.0 (Video) / 7.0 (Audio)</td><td>控制文本语义描述在自注意力层中的引导强度。</td></tr>
+      <tr><td>全参考图像源类型（ref_image_type）</td><td>"original"</td><td>支持在输入层完美提取并融合多达 9 张参考图像的无损像素特征。</td></tr>
+      <tr><td>Turbo VAE 混合（use_turbo_vae）</td><td>True</td><td>开启对基于 TinyShallow-7 蒸馏的超轻量化时空解码器支持。</td></tr>
+    </table>
+  </details>
+
+  <details open><summary>0.3.2 模型级固定参数</summary>
+    <table>
+      <tr><th>参数名</th><th>典型数值</th><th>设计原理说明</th></tr>
+      <tr><td>模型总层数（num_layers）</td><td>40 层</td><td>MHC-Transformer Block 内部堆叠深度。</td></tr>
+      <tr><td>多模态隐藏维度（hidden_size）</td><td>3072</td><td>单流自注意力计算的核心主干维度。</td></tr>
+      <tr><td>注意力头维度（head_dim）</td><td>128</td><td>自注意力投影子空间宽度。</td></tr>
+      <tr><td>Q 查询头数（num_query_groups）</td><td>24 头</td><td>支持最高 3072 / 128 = 24 头的并行多头自注意力。</td></tr>
+      <tr><td>专家总数（num_experts）</td><td>256</td><td>混合专家（MoE）层的总专家单元数，提供了无与伦比的模态自适应路由容量。</td></tr>
+      <tr><td>去噪迭代步数（num_inference_steps）</td><td>100 步</td><td>默认的流匹配 Diffusion 去噪Euler重采样迭代次数。</td></tr>
+    </table>
+  </details>
+
+  <details open><summary>0.3.3 子模块级架构参数</summary>
+    <table>
+      <tr><th>子模块</th><th>超参数名</th><th>配置值</th><th>原理解析说明</th></tr>
+      <tr><td rowspan="3"><b>SA-AudioVAE</b></td><td>输入形态</td><td>左右双声道 (Stereo)</td><td>采用 Oobleck 编解码内核，独立压缩双声道为时序 Latents。</td></tr>
+      <tr><td>激活函数 (activation)</td><td>snake</td><td>通过 SnakeBeta 周期性可训练激活，捕获极高维声学音调。</td></tr>
+      <tr><td>瓶颈处理</td><td>VAEBottleneck</td><td>提取 Diagonal Gaussian 变分特征并提供 KL Loss 计算。</td></tr>
+      <tr><td rowspan="4"><b>Multi-Head MoE</b></td><td>激活选择（activation_type）</td><td>swiglu7</td><td>SandAI 特有的 <code>swiglu7</code> 激活函数。</td></tr>
+      <tr><td>Top-k 路由数量（top_k）</td><td>6 专家</td><td>每个 token 沿 sigmoid 打分选择激活的局部专家数量。</td></tr>
+      <tr><td>专家隐藏特征大小</td><td>1280 维度</td><td>每个独立 MoE 专家的 MLP FFN 映射中间隐藏层宽度。</td></tr>
+      <tr><td>多头路由数（num_heads）</td><td>12 头</td><td>将 token 特征再次横向切分成 12 个独立 Head 进行子空间并行路由（Multi-Head MoE 核心）。</td></tr>
+      <tr><td rowspan="3"><b>MHC Handler</b></td><td>调制流数（num_stream）</td><td>4 流</td><td>通过在多模态特征通道前端复制 4 个平行 Stream 共同推进。</td></tr>
+      <tr><td>初始学习率权重 (alpha_init)</td><td>0.01</td><td>用于 MHC 缩放调制的控制参数。</td></tr>
+      <tr><td>Sink 数量（sink_token_num）</td><td>1 Token</td><td>注意力计算中引入 of Sinks Token，极大缓解注意力溢出（Sink 机制）。</td></tr>
+    </table>
+  </details>
+
+  <h3>0.4 输入规格与 Sequence Length 维度定义</h3>
+  <table>
+    <thead>
+      <tr><th>特征名称</th><th>张量规格格式 [dims] (类型)</th><th>实际运行 Sequence Length 维度定义</th><th>物理含义</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>text_states</code></td><td>[B, T_text, 5120] (bfloat16)</td><td>T_text (动态长度，由 Qwen3.5 文本编码器提取)</td><td>Qwen 2.5/3.5-32B 底座第 40 层提取的多模态对齐语义标记。</td></tr>
+      <tr><td><code>video_states</code></td><td>[B, L_video, 48] (bfloat16)</td><td>L_video = (video_T // 8) * (video_H // 16) * (video_W // 16)</td><td>由 Wan2.2 VAE 空间下采样 16 倍、时间维度压缩 8 倍后展开。</td></tr>
+      <tr><td><code>audio_states</code></td><td>[B, L_audio, 64] (bfloat16)</td><td>L_audio = audio_seconds * 25.0</td><td>由 SA-AudioVAE 按照 25 Hz 帧率生成的音频 Latent Token。</td></tr>
+      <tr><td><code>coords_mapping</code></td><td>[B, L_all, 3] (float32)</td><td>L_all = T_text + L_video + L_audio</td><td>用于 MM-RoPE 标定的每个多模态 Token 的三维 `(t, h, w)` 坐标。</td></tr>
+    </tbody>
+  </table>
+</details>
+
+<details open id="sec1"><summary>1. 整体架构</summary>
+  <p>MAGI-2-preview 摒弃了传统的串行或者简单的单流注意力结构，采用的是高吞吐、多路并行的<b>“全流式层级注意力（MHC）与多头 MoE 通道”</b>。其顶层数据流动分为：Pre-Adapter 对多模态序列在 `(t, h, w)` 维度上合并位置对齐 ➔ 输入 40 层 **Transformer Block** ➔ 使用 ModalityDispatcher 提取局部算子特征。在第 2 至第 37 层，常规的 MLP 块被 256 门通道的 **Multi-Head MoE（混合专家层）** 替代。每一层中，MHC 处理器会并行复制 4 个 Stream 平行处理隐藏特征，并通过 Sink Tokens 极大地稳定注意力梯度。最后，经过 Post-Adapter 解码出高质量的 2K 立体声音视频。</p>
+
+  <div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+
+    subgraph INPUTS [全模态特征输入]
+      TEXT["text: [B, T_text, 5120]"]
+      VIDEO["video: [B, L_video, 48]"]
+      AUDIO["audio: [B, L_audio, 64]"]
+    end
+
+    subgraph PRE_ADAPTER [1. Pre-Adapter 隐藏对齐]
+      P_ADAPT["Pre-Adapter Projection<br>text(5120)/video(48)/audio(64) to 3072"]
+      ROPE["Rotary Position Embedding<br>MM-RoPE (t, h, w) coordinate"]
+    end
+
+    subgraph OMNI_TRANS [2. MHC & Multi-Head MoE 核心自注意力层 ×40]
+      subgraph LAYER [Transformer Layer l]
+        MHC_PRE["MHC Pre-Attention Handler<br>Split into 4 Parallel Streams"]
+        LN_IN["MultiModalityRMSNorm (3072)"]
+        SINK_ATT["Attention with 1 Sink Token<br>num_query_groups = 24"]
+        MHC_MID["MHC Post-Attention Handler"]
+        MHC_UP["MHC Pre-MLP Handler"]
+        MH_MOE["Multi-Head MoE (Top-6 Route)<br>256 experts, SwiGLU7 Activation"]
+        MHC_POST["MHC Post-MLP Handler<br>Re-combine 4 Streams to 3072"]
+      end
+    end
+
+    subgraph POST_ADAPTER [3. Post-Adapter 像素重构]
+      POST_AD["Post-Adapter Layer"]
+      V_DEC["Sa-VAE Decoder (Wan2.2)<br>[B, L_video, 48] to Video RGB"]
+      A_DEC["SA-AudioVAE Decoder<br>[B, L_audio, 64] to Stereo Audio"]
+    end
+
+    %% Prefix Dataflow
+    TEXT --> P_ADAPT
+    VIDEO --> P_ADAPT
+    AUDIO --> P_ADAPT
+    P_ADAPT -->|"x_joint: [B, L_all, 3072]"| ROPE --> MHC_PRE
+    
+    %% Layer Processing
+    MHC_PRE --> LN_IN --> SINK_ATT --> MHC_MID --> MHC_UP --> MH_MOE --> MHC_POST
+    
+    %% Post Processing
+    MHC_POST -->|"Final Output"| POST_AD
+    POST_AD -->|"video_latent"| V_DEC
+    POST_AD -->|"audio_latent"| A_DEC
+
+    class SINK_ATT,MH_MOE,V_DEC core;
+    class P_ADAPT,ROPE,MHC_PRE,LN_IN,MHC_POST,A_DEC key;
+    class TEXT,VIDEO,AUDIO,MHC_MID,MHC_UP,POST_AD aux;
+  </div>
+  <div class="diag-cap">图 1：MAGI-2-preview 端到端自适应混合专家前向与重构计算流。</div>
+
+  <h3>1.1 子模块连接与关系</h3>
+  <ul>
+    <li><a href="#sec2-1">2.1 Pre-Adapter & Post-Adapter</a>：负责隐藏空间的入口与出口对齐。Pre-Adapter 将输入的不同维度通道（5120/48/64）通过各自的 Linear 转换为 3072 主隐藏维度；Post-Adapter 则将其映射回原始的 Latents 特征空间中。</li>
+    <li><a href="#sec2-2">2.2 MH-MoE Layer (混合专家层)</a>：处于模型的核心第 2 层至 37 层。由 256 个独立的 MoE 专家组成，每个 Token 特征被划分为 12 个多头子空间，在 12 个多头下独立计算 top-k 概率（Sigmoid 门控）分配并汇聚，提供了极其强大的并行非线性转换能力。</li>
+    <li><a href="#sec2-3">2.3 Attention Layer with Sink Token (带 Sink 自注意力)</a>：由 24 头 Query 和 8 组自注意力 GQA 组成。其核心是在注意力矩阵中引入了 1 个不可训练的 Sink Token，通过全局 Causal 掩码处理，无缝消除自注意力在长视频重构时的打分溢出，极大提升重构质量。</li>
+    <li><a href="#sec2-4">2.4 Turbo-VAED 独立自研解码器</a>：为大幅优化高保真视频重建延迟，MAGI-2 特别引入了全新的 3D 因果深度可分离卷积（Depthwise Separable 3D Conv）和时空转排插值。</li>
+  </ul>
+</details>
+
+<details open id="sec2"><summary>2. 子模块拆解</summary>
+
+  <!-- 2.1 Multi-Head MoE Layer -->
+  <details open id="sec2-1"><summary>2.1 Multi-Head MoE Layer (混合专家层) 详解</summary>
+    <p><b>功能说明：</b> MAGI-2 技术精髓。为了容纳多模态长视频生成的超大信息量，其抛弃了传统的单流 FFN，而是在第 2-37 层引入了多头混合专家（Multi-Head MoE）。包含 256 个并行的门专家。特征张量 `x: [B, L_all, 3072]` 输入后，会被沿隐藏维度分成 12 个头（每一个头宽度为 256 维度）。在每一个多头子空间下，门控通过 Sigmoid 分配概率并沿 Top-6 规则将信息分发给 256 个不同的 MLP 专家，最后进行特征还原。此结构在计算吞吐量上实现了飞跃。</p>
+    
+    <pre class="pseudocode"># Multi-Head MoE 前向路由计算
+def multi_head_moe_forward(x, modality_dispatcher):
+    # x shape: [B, L_all, 3072]
+    # 1. 横向切分成 12 个 Multi-Head 子空间
+    B, L_all, C = x.shape # C = 3072
+    x_heads = x.view(B * L_all, 12, 256) # -> [Token_num, 12, 256]
+    
+    # 2. 路由概率计算（门控 Sigmoid）
+    # self.router: nn.Linear(256, 256) -> [Token_num, 12, 256_experts]
+    route_logits = self.router(x_heads) 
+    route_probs = sigmoid(route_logits * route_scale) 
+    
+    # 3. Top-6 专家选择与局部归一化
+    # probs: [Token_num, 12, 6], indices: [Token_num, 12, 6]
+    probs, indices = topk(route_probs, k=6, dim=-1)
+    if route_norm:
+        probs = probs / probs.sum(dim=-1, keepdim=True)
+        
+    # 4. 信息分发与 Grouped Linear 专家级 SwiGLU7 自适应激活计算
+    # 256 个专家各自的隐藏宽度为 1280
+    # W_gate 与 W_up 的映射维度为 [256, 1280]
+    # 对 12 个头的分发采用高效的 Triton 核心算子 _mh_moe_fwd 并行执行
+    moe_out_heads = flash_mh_moe_fwd(x_heads, probs, indices, W_gate, W_up, W_down)
+    
+    # 5. 合并多头并输出
+    moe_out = moe_out_heads.view(B, L_all, 3072)
+    return moe_out</pre>
+    
+    <div class="mermaid">flowchart TD
+      X["x_in: [B, L_all, 3072]"] --> SPLIT["Reshape to Multi-Head: [B*L_all, 12, 256]"]
+      SPLIT --> ROUT["router: Linear(256, 256)"]
+      ROUT -->|"route_logits"| SIG["Sigmoid & Route Scale"]
+      SIG -->|"route_probs: [B*L_all, 12, 256]"| TOPK["Top-6 Max Selector"]
+      TOPK -->|"probs: [B*L_all, 12, 6]"| DISPATCH["flash_mh_moe_fwd (Triton Engine)"]
+      SPLIT --> DISPATCH
+      DISPATCH -->|"expert_out: [B*L_all, 12, 256]"| CONCAT["Merge Heads back to 3072"]
+      CONCAT --> Y["moe_out: [B, L_all, 3072]"]
+    </div>
+    
+    <p class="code-path">代码路径：<code>inference/model/magi2_preview.py:2495-2685</code> (CoreMultiHeadMoE) · <code>inference/model/magi2_preview.py:87-98</code> (swiglu7)</p>
+    
+    <details><summary>关键算法步骤 · 1. Router Projections</summary>
+      <table>
+        <tr><th>输入张量格式 [dims] (物理含义)</th><th>输出张量格式 [dims] (物理含义)</th><th>核心层参数与维度说明</th><th>算子物理变换</th></tr>
+        <tr><td>x_heads: [Token_num, 12, 256] (12 头子特征向量)</td><td>route_logits: [Token_num, 12, 256]</td><td>W_route: [256, 256] (256维隐藏 ➔ 256个专家空间)</td><td>将多头子空间的 256 维 Token 特征投影到 256 个专家门控打分空间。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 2. Triton Grouped SwiGLU7 Activation (swiglu7 核心机制)</summary>
+      <p>对于路由到每个专家的特征向量，其内部采用 SandAI 独家优化的 <code>swiglu7</code> 自适应激活（带动态输入裁剪，极高地防御长文本去噪时的数值溢出崩溃）：</p>
+      <table>
+        <tr><th>特征映射步骤</th><th>输入张量格式 [dims]</th><th>输出张量格式 [dims]</th><th>核心投影参数</th><th>计算细节公式</th></tr>
+        <tr><td>W_gate / W_up Parallel</td><td>x_expert: [Token_exp, 256]</td><td>h_gated: [Token_exp, 1280]</td><td>W_gate, W_up: [256, 1280]</td><td>并行进行专家线性特征放大映射。</td></tr>
+        <tr><td>swiglu7 Activation</td><td>h_gated: [Token_exp, 2560] (2路合并)</td><td>h_act: [Token_exp, 1280]</td><td>无参数，动态边界裁剪</td><td>计算公式：<code>x_glu, x_lin = x[::2], x[1::2]</code>; 对 x_glu 裁剪至 7.0 边界；<code>y = (x_glu * Sigmoid(1.702 * x_glu)) * (x_lin + 1)</code>。</td></tr>
+        <tr><td>W_down Projection</td><td>h_act: [Token_exp, 1280]</td><td>out_exp: [Token_exp, 256]</td><td>W_down: [1280, 256]</td><td>将专家非线性激活后的信息向下重新投射回 256 维头特征空间。</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <!-- 2.2 Attention Block -->
+  <details open id="sec2-2"><summary>2.2 Attention Layer with Sink Token 详解</summary>
+    <p><b>功能说明：</b> 多模态单流自注意力的前向计算通道，处于 TransformerLayer 核心内部。为了防止长序列多摄像头融合时由于因果 Mask 机制导致的注意力分值在端部过度溢出产生白噪点，本模型引入了 1 个 Sink Token。在 40 层 Transformer 中，每一层注意力机制都会并行计算 Query 并沿 MM-RoPE 对位置偏置进行叠加，最后由 Triton 优化的 FA3VarlenFuncWithSink 算子进行注意力加权汇聚。</p>
+
+    <pre class="pseudocode"># Attention with Sink Token 计算流
+def attention_with_sink_forward(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes):
+    # x: [B, L_all, 3072]
+    # 1. 差异化投影 (Query / Key-Value)
+    # GQA 组数 = 8，num_query_groups = 24
+    q_all = W_q(x).view(B, L_all, 24, 128).transpose(1, 2) # [B, 24, L_all, 128]
+    k_all = W_k(x).view(B, L_all, 8, 128).transpose(1, 2)  # [B, 8, L_all, 128]
+    v_all = W_v(x).view(B, L_all, 8, 128).transpose(1, 2)  # [B, 8, L_all, 128]
+    
+    # 2. 注入 3D MM-RoPE
+    q_rope, k_rope = apply_rotary_emb(q_all, k_all, rope)
+    
+    # 3. 引入 1 个 Sink Token (稳定打分)
+    # self.sinks: [1, 24, 1, 128] 可学习参数
+    # 将其拼接到注意力 Key/Value 前端，以阻挡无效梯度
+    k_sink = cat([self.sinks_k, k_rope], dim=2)
+    v_sink = cat([self.sinks_v, v_all], dim=2)
+    
+    # 4. 统一调用带有 Sink 适配的 FlashAttention 3
+    # compute (Q_rope @ K_sink^T) 并沿 Causal Mask 进行加权
+    attn_out = fa3_varlen_func_with_sink(
+        q_rope, k_sink, v_sink, 
+        sink_token_num=1, 
+        softcap=self.attn_softcap
+    ) # -> [B, L_all, 3072]
+    
+    # 5. Out 投影输出
+    out = W_out(attn_out) # nn.Linear(3072, 3072) -> [B, L_all, 3072]
+    return out</pre>
+
+    <div class="mermaid">flowchart TD
+      X["x: [B, L_all, 3072]"] --> QKV["Q/K/V Projections (head_dim=128, heads_q=24)"]
+      QKV -->|"q_raw: [B, 24, L_all, 128]"| ROPE["Apply 3D MM-RoPE"]
+      QKV -->|"k_raw: [B, 8, L_all, 128]"| SINK_CAT["Concat 1 Sink Token to Key & Value"]
+      ROPE -->|"q_rope"| FA3["fa3_varlen_func_with_sink"]
+      SINK_CAT -->|"k_sink & v_sink"| FA3
+      FA3 -->|"context: [B, L_all, 3072]"| OUT["W_out: nn.Linear(3072, 3072)"]
+      OUT --> Y["out: [B, L_all, 3072]"]
+    </div>
+
+    <p class="code-path">代码路径：<code>inference/model/magi2_preview.py:2326-2426</code> (Attention) · <code>inference/model/magi2_preview.py:35-39</code> (fa3_varlen_func_with_sink)</p>
+
+    <details><summary>关键算法步骤 · 1. QKV Multi-Modality Projections</summary>
+      <table>
+        <tr><th>核心投影层</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>权重及偏置尺寸 (Shape)</th><th>计算机理</th></tr>
+        <tr><td>W_q Query</td><td>norm_x: [B, L_all, 3072]</td><td>q: [B, L_all, 3072]</td><td>W_q: [3072, 3072] (通道不变投影)</td><td>提取 24 头、单头 128 维度的 Q 查询。[3072, 3072] 即为 W_q 的输入输出维度。</td></tr>
+        <tr><td>W_k / W_v Key-Value</td><td>norm_x: [B, L_all, 3072]</td><td>k, v: [B, L_all, 1024]</td><td>W_k, W_v: [3072, 1024] (1024 = 8 组 × 128 头宽)</td><td>组注意力（GQA=8）的键值提取。</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 2. Out Projection</summary>
+      <table>
+        <tr><th>输入张量格式 [dims] (物理含义)</th><th>输出张量格式 [dims] (物理含义)</th><th>矩阵权重尺寸及偏置</th><th>物理映射细节</th></tr>
+        <tr><td>attn_out: [B, L_all, 3072]</td><td>out: [B, L_all, 3072]</td><td>weight: [3072, 3072], bias: None</td><td>将 24 头加权融合后的注意力表征，重新进行线性交互投射回 3072 宽度空间。</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <!-- 2.3 Turbo-VAED Decoder -->
+  <details open id="sec2-3"><summary>2.3 Turbo-VAED 自研高性能时空解码器 详解</summary>
+    <p><b>功能说明：</b> 为了加速 Wan2.2 VAE 笨重的 3D 反卷积进程，MAGI-2 专门开发了自研的 <code>TurboVAED</code> 深度轻量化时空解码器。它创新地使用了 <b>3D 深度可分离卷积（Causal Depthwise Separable 3D Conv）</b>，将普通 3D 卷积的密集算力拆分为空间 2D 深度卷积与时域 1D 卷积。并通过多级 ResNet3d 模块级联重建，在不损耗保真度的前提下，将重构时钟周期压缩至 Wan 原始 VAE 解码器的 1/4。</p>
+
+    <pre class="pseudocode"># TurboVAED 3D 深度可分离卷积前向步骤
+def causal_depthwise_separable_3d_forward(x):
+    # x shape: [B, C, T, H, W]
+    # 1. 空间 2D 深度卷积 (Depthwise Conv)
+    # kernels: [C, 1, 1, K_h, K_w]
+    x_sp = F.conv3d(
+        x, weight=spatial_weight, bias=None, 
+        stride=1, padding=(0, pad_h, pad_w), groups=C
+    )
+    
+    # 2. 时域 1D 卷积 (Causal Temporal Conv)
+    # 引入因果 Padded 截断以稳定时序流
+    x_pad = temporal_causal_pad(x_sp, pad_t)
+    x_temp = F.conv3d(
+        x_pad, weight=temporal_weight, bias=None, 
+        stride=1, padding=0, groups=C
+    )
+    
+    # 3. 1x1 点对点投影融合 (Pointwise Conv)
+    out = F.conv3d(x_temp, weight=pointwise_weight, bias=bias)
+    return out</pre>
+
+    <div class="mermaid">flowchart TD
+      X["x: [B, C, T, H, W]"] --> DW["Spatial Conv3D (groups = C, kernel_size = [1, K_h, K_w])"]
+      DW -->|"x_sp"| T_PAD["Causal Temporal Pad"]
+      T_PAD -->|"x_pad"| TW["Temporal Conv3D (groups = C, kernel_size = [K_t, 1, 1])"]
+      TW -->|"x_temp"| PW["Pointwise Conv3D (kernel_size = 1)"]
+      PW --> OUT["out: [B, C_out, T, H, W]"]
+    </div>
+
+    <p class="code-path">代码路径：<code>inference/model/turbo_vaed.py:226-287</code> (TurboVAEDCausalDepthwiseSeparableConv3d) · <code>inference/model/sa_audio_vae.py:218-301</code> (AudioAutoencoder)</p>
+
+    <details><summary>关键算法步骤 · 1. Depthwise Separable conv3d Matrix Shape</summary>
+      <table>
+        <tr><th>核心算子阶段</th><th>输入张量 (Shape)</th><th>输出张量 (Shape)</th><th>参数及映射大小</th><th>计算机理说明</th></tr>
+        <tr><td>Spatial Conv3D</td><td>x: [B, C, T, H, W]</td><td>x_sp: [B, C, T, H, W]</td><td>spatial_weight: [C, 1, 1, 3, 3]</td><td>组数 groups=C 的通道纯空间逐层卷积，实现 [3,3] 空间滤波。</td></tr>
+        <tr><td>Temporal Conv3D</td><td>x_pad: [B, C, T+2, H, W]</td><td>x_temp: [B, C, T, H, W]</td><td>temporal_weight: [C, 1, 3, 1, 1]</td><td>组数 groups=C 的通道纯时序因果一维卷积，实现时序特征交叠。</td></tr>
+        <tr><td>Pointwise Conv3D</td><td>x_temp: [B, C, T, H, W]</td><td>out: [B, C_out, T, H, W]</td><td>pointwise_weight: [C_out, C, 1, 1, 1], bias: [C_out]</td><td>在隐藏维度完成不同通道之间的高频线性交叉，[C_out, C] 即为点对点投影乘矩阵参数。</td></tr>
+      </table>
+    </details>
+  </details>
+</details>
+
+
+
+<details open id="sec4"><summary>4. 参考文献</summary>
+  <ol class="ref-list">
+    <li id="ref1">SandAI Org. <em>MAGI-2-preview: Advanced Multi-Head MoE Video Generator</em>. <a href="https://github.com/SandAI-org/MAGI-2-preview" target="_blank">MAGI-2 GitHub Repo</a></li>
+    <li id="ref2">GAIR NLP. <em>daVinci-MagiHuman (Apache-2.0) Architecture References</em>. <a href="https://github.com/GAIR-NLP/daVinci-MagiHuman" target="_blank">GAIR-NLP References</a></li>
+    <li id="ref3">Stability AI. <em>Stable Audio Open VAE Definitions</em>. <a href="https://huggingface.co/stabilityai/stable-audio-open-1.0" target="_blank">Stable Audio Open Model Card</a></li>
+  </ol>
+</details>
+
+</body>
+</html>

@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ACE Music V1 Flash 架构分析</title>
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, securityLevel: 'loose', flowchart: { useMaxWidth: true } });
+</script>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1120px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 2.2em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92em; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef3fc; }
+  .diag-cap { font-size: 0.85em; color: #6b7280; text-align: center; margin: 8px 0 8px; }
+  .mermaid { text-align: center; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+  .ref-list li { margin-bottom: 6px; }
+  sup a { text-decoration: none; color: #1668dc; font-weight: 600; }
+  .note { font-size: 0.9em; color: #4b5563; background: #f9fafb; border-left: 3px solid #c5cbd2; padding: 8px 12px; margin: 12px 0; }
+  .subtitle { font-size: 0.95em; color: #4b5563; margin-top: -8px; }
+  .toc { list-style: none; padding-left: 0; }
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: #1668dc; text-decoration: none; }
+  .code-path { font-size: 0.85em; color: #4b5563; background: #f9fafb; border-left: 3px solid #9aa0a6; padding: 6px 12px; margin: 6px 0 4px; }
+  .code-path code { background: #e8eefc; padding: 1px 4px; border-radius: 3px; }
+  .offline-hint { font-size: 0.85em; color: #9aa0a6; }
+  .formula { font-family: "SF Mono", Menlo, Consolas, monospace; background: #f9fafb; border-left: 3px solid #1668dc; padding: 8px 12px; }
+  .pseudocode { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 0.88em; background: #f9fafb; border-left: 3px solid #d93025; padding: 10px 14px; overflow-x: auto; white-space: pre; }
+  details { border: 1px solid #e5e7eb; border-radius: 6px; margin: 10px 0; padding: 6px 12px; background: #fdfdfe; }
+  details details { border-left: 3px solid #c5cbd2; margin: 8px 0 8px 0; background: #fafbfc; }
+  details details details { border-left: 3px solid #e5e7eb; }
+  summary { cursor: pointer; font-weight: 600; color: #0b2b52; outline: none; padding: 4px 0; }
+  summary:hover { color: #1668dc; }
+  summary::before { content: "▸ "; color: #1668dc; }
+  details[open] > summary::before { content: "▾ "; }
+  .meta { background: #fff7e6; border-left: 4px solid #fa8c16; padding: 8px 12px; margin: 10px 0; font-size: 0.9em; }
+</style>
+</head>
+<body>
+
+<h1>ACE Music V1 Flash 架构分析</h1>
+<p class="subtitle">Loop Is All You Need：Qwen3.5-2B 循环 Transformer 骨干（24 层权重→32 层计算）+ 2B 流匹配 DiT + EAR_VAE2 谱解码器 · 48kHz 立体声整曲本地流式生成</p>
+<p class="offline-hint">提示：架构图由 Mermaid（CDN）渲染，离线打开时图不显示，但正文与表格均可读；各节可点击标题折叠。</p>
+
+<h2>目录</h2>
+<ul class="toc">
+  <li><a href="#sec0">0. 模型介绍</a></li>
+  <li><a href="#sec1">1. 整体架构</a></li>
+  <li><a href="#sec2">2. 子模块拆解</a></li>
+  <li><a href="#sec4">4. 参考文献</a></li>
+</ul>
+
+<details open id="sec0"><summary>0. 模型介绍</summary>
+  <h3>0.1 功能定位</h3>
+  <p>ACE Music V1 Flash 是一个面向<strong>本地推理</strong>的整曲音乐生成模型：输入一段文本描述 + 可选歌词，输出最长 10 分钟、48 kHz 立体声的完整歌曲（30 种语言演唱或纯器乐）。核心创新是把 Qwen3.5-2B 改造成<strong>循环 Transformer（looped transformer）</strong>——用 24 层权重跑出 32 层（默认）甚至 40 层的计算深度，以更小权重/显存换取更深网络，从而能在笔记本（8 GB GPU）上以快于实播的速度流式生成整曲。<sup><a href="#ref2">[2]</a></sup></p>
+
+  <div class="meta"><strong>组件元数据（继承沿用 vs 自研）</strong>
+    <ul>
+      <li><strong>循环语言模型（骨干）</strong>：基于 <a href="https://huggingface.co/Qwen/Qwen3.5-2B-Base">Qwen3.5-2B-Base</a> 改造，24 层权重，混合「门控线性注意力（Gated DeltaNet, GDN）+ 全注意力」；新增循环边界注入（自研）。</li>
+      <li><strong>DSpark 草稿模型（自研辅助）</strong>：5 层全注意力小模型，读取骨干 5 个隐藏态抽头做投机解码。</li>
+      <li><strong>DiT（骨干）</strong>：自研 2B 流匹配扩散 Transformer，复用 Qwen3.5 层结构（GDN + 全注意力 + Refiner）。</li>
+      <li><strong>文本编码器 ×2（继承沿用）</strong>：两个 24 层因果 Qwen3.5 塔（prompt ≤512、lyric ≤2048），BF16 约 2.8 GiB，按需驻留。<code>dit.py:156-176</code></li>
+      <li><strong>音频解码器（继承沿用型）</strong>：沿用 <strong>EAR_VAE2</strong> 谱解码器（Apache-2.0，仅含 decoder + 激活 + iSTFT），只做推理侧裁剪。<code>audio_decoder_model.py:1-6</code></li>
+    </ul>
+  </div>
+
+  <h3>0.2 业务与应用层参数</h3>
+  <table>
+    <thead><tr><th>参数名</th><th>数值</th><th>设计目的/垂域说明</th></tr></thead>
+    <tbody>
+      <tr><td>输出采样率</td><td><code>48 000 Hz</code> 立体声</td><td>高保真音乐（<code>timeline.py:8 SAMPLE_RATE=48_000</code>）</td></tr>
+      <tr><td>音乐 Token 频率</td><td><code>25 Hz</code>（每秒 25 个 token）</td><td>每 token 对应一帧音频潜在表示（<code>timeline.py:7 FRAME_RATE=25</code>）</td></tr>
+      <tr><td>每帧采样数</td><td><code>1920</code> 采样/帧</td><td><code>48 000/25</code>（<code>timeline.py:9</code>）</td></tr>
+      <tr><td>流式窗口</td><td><code>768</code> 帧 = 256 上下文 + 512 新帧</td><td>首窗 30.72 s；后续窗口回放 256 帧保证连续（<code>timeline.py:11-13</code>）</td></tr>
+      <tr><td>最长歌曲</td><td>10 分钟</td><td>README</td></tr>
+      <tr><td>首音频延迟</td><td>RTX 5090 约 4.4 s / M5 Max 约 10.7 s</td><td>流式（README）</td></tr>
+      <tr><td>循环深度</td><td><code>1 / 2 / 3</code>（默认 2）</td><td>核心块循环次数，环境变量 <code>ACEMUSIC_LOOP_DEPTH</code>（<code>loop_config.py:10-15</code>）</td></tr>
+      <tr><td>音乐词表大小</td><td><code>32 768</code></td><td>音乐 token 词表（<code>HOW_IT_WORKS.md:18</code>、<code>dit.py:381</code>）</td></tr>
+      <tr><td>LM 全词表</td><td><code>280 845</code></td><td>含文本/规划/乐谱 token（<code>dspark.py:109</code>）</td></tr>
+    </tbody>
+  </table>
+
+  <h3>0.3 模型级骨干参数</h3>
+  <table>
+    <thead><tr><th>参数名</th><th>数值</th><th>设计目的/垂域说明</th></tr></thead>
+    <tbody>
+      <tr><td>总参数量</td><td>约 4B（LM ≈2B + DiT ≈2B，解码器/编码器另计）</td><td>README：LM 为 2B、DiT 为 2B</td></tr>
+      <tr><td>LM 骨干</td><td>Qwen3.5-2B，24 物理层</td><td>前奏 8 + 核心 8×d + 尾声 8（<code>flash_loop.py:47</code>）</td></tr>
+      <tr><td>LM 逻辑层数（depth=2）</td><td><code>32</code> = 8 + 8×2 + 8</td><td>24 层权重 → 32 层计算（<code>flash_loop.py:11-12</code>）</td></tr>
+      <tr><td>LM 隐藏维</td><td><code>2048</code></td><td><code>flash_loop.py:204</code></td></tr>
+      <tr><td>LM MLP 中间维</td><td><code>6144</code>（SwiGLU gate/up 各 6144）</td><td><code>layers.py:24</code>「6 144 值」</td></tr>
+      <tr><td>LM 注意力混合</td><td>每 4 层中 3 层 GDN + 1 层全注意力</td><td>固定大小状态，长序列低成本续写（<code>HOW_IT_WORKS.md:41</code>）</td></tr>
+      <tr><td>LM 上下文长度</td><td><code>24 576</code></td><td><code>flash_loop.py:48 CONTEXT=24576</code></td></tr>
+      <tr><td>DiT 骨干</td><td>2B，24 层 Qwen3.5 塔，patch_size=1</td><td><code>mlx/dit.py:73</code>、<code>dit.py:108</code></td></tr>
+      <tr><td>DiT 隐藏维</td><td><code>2048</code></td><td><code>mlx/dit.py:73</code></td></tr>
+      <tr><td>DiT 全注意力头数</td><td><code>8</code>（第 19、23 层）</td><td><code>mlx/dit.py:88</code></td></tr>
+      <tr><td>DiT 线性键头数</td><td><code>16</code>（GDN 层）</td><td><code>mlx/dit.py:88</code></td></tr>
+      <tr><td>流匹配迭代</td><td>默认 <code>16</code> 求解区间，midpoint 采样 = <code>32</code> 次网络前向/窗口</td><td><code>dit.py:362</code>、<code>solver.py:9-11</code></td></tr>
+      <tr><td>音频潜在维度</td><td><code>128</code> 通道 @25 fps</td><td><code>timeline.py:38</code>、<code>dit_model.py:195</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>0.4 输入规格</h3>
+  <table>
+    <thead><tr><th>输入</th><th>name: [dims] (values)</th><th>序列长度</th></tr></thead>
+    <tbody>
+      <tr><td>文本描述（prompt）</td><td><code>ids_prompt: [1, Tp] (Tp ≤ 512)</code></td><td>≤512 token</td></tr>
+      <tr><td>歌词（lyric）</td><td><code>ids_lyric: [1, Tl] (Tl ≤ 2048)</code></td><td>≤2048 token</td></tr>
+      <tr><td>音乐 Token（DiT 输入）</td><td><code>music_tokens: [L] (0..32767)</code></td><td>L = 25 × 秒数</td></tr>
+      <tr><td>噪声（流匹配起点）</td><td><code>noise: [L, 128] (N(0,1))</code></td><td>L 帧</td></tr>
+    </tbody>
+  </table>
+</details>
+
+<details open id="sec1"><summary>1. 整体架构</summary>
+
+  <div class="mermaid">
+flowchart TD
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef aux fill:#f3f4f6,stroke:#9aa0a6,stroke-width:1px,color:#5f6368;
+    DESC["描述 + 歌词"] -->|"ids: [1, T]"| LM["循环语言模型 (Qwen3.5-2B looped)"]
+    LM -->|"plan / score(ABC) / music tokens"| TOK["music_tokens: [L]"]
+    DRAFT["DSpark 草稿模型"] -.->|"投机 8 token/轮"| LM
+    TOK -->|"ids: [L] (0..32767)"| DIT["DiT 流匹配 (2B)"]
+    DESC -->|"条件编码"| ENC["文本编码器 ×2 (prompt/lyric)"]
+    ENC -->|"prompt_h / lyric_h"| DIT
+    DIT -->|"latent: [L, 128] @25fps"| DEC["音频解码器 (EAR_VAE2 谱解码)"]
+    DEC -->|"48kHz 立体声 PCM"| OUT["整曲音频"]
+    class LM,DIT core;
+    class DEC,ENC key;
+    class DRAFT,TOK,OUT aux;
+  </div>
+  <div class="diag-cap">图 1：三模型串行流水线（LM → DiT → 音频解码器），DSpark 作为 LM 的投机草稿加速。shape 标注；dtype 见 1.2 规格表。</div>
+
+  <div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    EMB["embed_tokens [L,2048]"] --> P["prelude 层 0-7 (8 层)"]
+    P -->|"h: [L,2048]"| B1["loop boundary 第1次"]
+    B1 --> C1["core 层 8-15 (8 层)"]
+    C1 --> B2["loop boundary 第2次"]
+    B2 --> C2["core 层 8-15 (同权重)"]
+    C2 --> D["coda 层 16-23 (8 层)"]
+    D --> N["final norm"] --> HEAD["tied lm_head"]
+    class C1,C2 core;
+    class P,D key;
+  </div>
+  <div class="diag-cap">图 2：循环 Transformer 布局（depth=2）——前奏 8 层、共享核心 8 层循环 2 次、尾声 8 层；24 层权重 → 32 层计算。</div>
+
+  <h3>1.1 子模块清单与连接</h3>
+  <ul>
+    <li><a href="#sec2-1">2.1 循环语言模型（Looped LM / Qwen3.5）</a>：自回归生成规划、可选 ABC 乐谱与音乐 token（25Hz），骨干为 GDN+全注意力混合层，含循环边界状态注入与 DSpark 投机解码。</li>
+    <li><a href="#sec2-2">2.2 扩散变换器（DiT / FlowText2Music）</a>：流匹配（Flow Matching）将音乐 token + 文本条件去噪为 128 通道音频 latent，双向 Qwen3.5 塔 + 文本编码器 + Refiner。</li>
+    <li><a href="#sec2-3">2.3 音频解码器（EAR_VAE2 谱解码）</a>：卷积上采样解码器将 latent 预测为左右声道复频谱，iSTFT 还原 48kHz 立体声波形。</li>
+  </ul>
+  <p class="note">连接关系：LM 输出的 music tokens 与两个文本编码器（prompt/lyric）的隐藏态共同作为 DiT 输入；DiT 输出 128 维 latent 送入音频解码器。文本编码器为 24 层因果 Qwen3.5 塔，仅推理期使用一次，可驻留主存按需上传（低显存模式）。</p>
+
+  <h3>1.2 全局规格表（维度符号约定）</h3>
+  <table>
+    <thead><tr><th>符号</th><th>含义</th><th>取值</th></tr></thead>
+    <tbody>
+      <tr><td>B</td><td>批大小</td><td>1（逐曲生成）</td></tr>
+      <tr><td>T / Tp / Tl</td><td>文本长度 / prompt / lyric</td><td>≤512 / ≤2048</td></tr>
+      <tr><td>C</td><td>隐藏维（LM 与 DiT 塔）</td><td>2048</td></tr>
+      <tr><td>C<sub>int</sub></td><td>LM MLP 中间维</td><td>6144（gate/up 各一）</td></tr>
+      <tr><td>D</td><td>音频 latent 维</td><td>128</td></tr>
+      <tr><td>L</td><td>音频帧/序列长</td><td>25 × 秒数</td></tr>
+      <tr><td>S</td><td>注意力序列长</td><td>prefix + 1(时间) + L</td></tr>
+      <tr><td>W</td><td>流式窗口帧数</td><td>768（256+512）</td></tr>
+      <tr><td>dtype（计算）</td><td>骨干计算精度</td><td>bf16 主计算；fp32 关键路径（norm/softplus/采样状态）</td></tr>
+      <tr><td>dtype（解码器）</td><td>谱解码器精度</td><td>fp16（CUDA/MUSA 默认），iSTFT 保持 fp32</td></tr>
+    </tbody>
+  </table>
+</details>
+
+<details open id="sec2"><summary>2. 子模块拆解</summary>
+
+  <details open id="sec2-1"><summary>2.1 循环语言模型（Looped LM / Qwen3.5-2B）</summary>
+    <p>LM 负责「规划 → 乐谱 → 音乐 token」三阶段自回归生成。其骨干是 Qwen3.5-2B：24 个物理层，每层由 <strong>输入 RMSNorm → 混合器（GDN 或全注意力）→ 残差 → post-RMSNorm → SwiGLU MLP → 残差</strong> 组成。每 4 层中 3 层用 Gated DeltaNet（门控线性注意力，固定大小循环状态，不回溯所有历史 token），第 4 层用全注意力。循环机制把 24 层权重展开为 32（depth=2）或 40（depth=3）层计算。</p>
+
+    <h4>2.1.1 循环展开与循环边界（核心创新）</h4>
+    <p>逻辑层列表 = 前奏 <code>0-7</code> + 核心 <code>8-15</code> × <code>depth</code> + 尾声 <code>16-23</code>。核心层是同组权重对象重复出现，权重只在显存存一份。每次进入核心块前施加「循环边界」：第一次访问把前奏输出投影成 write 向量写入初始状态；后续访问用同一 write 精修上一轮状态。</p>
+    <pre class="pseudocode"># flash_loop.py:198-213  Model._expand()
+tower.layers = logical                       # 24 物理层 -> 逻辑访问列表
+logical = physical[:8]                        # prelude 0-7
+logical[tap] = PositionTap(physical[tap], loop)   # 记录绝对 token 位置
+for visit in range(depth):                    # depth=1/2/3
+    logical.append(Boundary(physical[8], loop, first=(visit==0)))
+    logical.extend(physical[9:16])            # 共享核心 8-15
+logical.extend(physical[16:])                 # coda 16-23
+
+# flash_loop.py:103-121  Boundary.__call__
+if first:
+    loop.write = (hidden @ loop.projection.T) * loop.scale          # P(h) * softplus(dt_bias)
+    state = loop.initial[start : start+length]                       # 初始状态表查表
+else:
+    state = hidden
+retained = state * loop.decay                                       # decay = exp(-softplus(dt_bias)*exp(log_a))
+retained = 正交化(retained, loop.write, ortho_eps)                    # 可选正交注入(orthoinj)
+return self.layer(retained + loop.write, ...)                        # 混合后进入核心层</pre>
+    <p class="formula">边界递推：<code>write = P(h)·softplus(dt_bias)</code>；<code>decay = exp(−softplus(dt_bias)·exp(log_a))</code>；<code>h' = retained·decay + write</code>（<code>P∈R^{2048×2048}</code>，<code>scale/decay∈R^{2048}</code>，<code>initial_state∈R^{24576×2048}</code>）。</p>
+    <p class="code-path">代码路径：<code>acemusic/lm/flash_loop.py:47</code>（CORE 定义）· <code>flash_loop.py:96-121</code>（Boundary）· <code>flash_loop.py:51-69</code>（_Loop 加载 projection/dt_bias/log_a/initial_state）· <code>acemusic/lm/loop_config.py:10-15</code>（loop_depth）</p>
+
+    <h4>2.1.2 Qwen3.5 骨干层（GDN 混合器 + 全注意力 + SwiGLU MLP）</h4>
+    <div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    X["x: [S,2048]"] --> N1["input_layernorm (RMSNorm)"]
+    N1 --> MIX["混合器: GDN / 全注意力"]
+    MIX -->|"u: [S,2048]"| ADD1["残差 x+u"]
+    ADD1 --> N2["post_attention_layernorm"]
+    N2 --> MLP["MLP: gate/up->SiLU->down"]
+    MLP -->|"m: [S,2048]"| ADD2["残差 +m"]
+    ADD2 --> Y["y: [S,2048]"]
+    class MIX,MLP key;
+    </div>
+    <div class="diag-cap">图 3：单层前向（Qwen3.5 DecoderLayer）。GDN 层在双向 DiT 塔中还会按奇偶层反向扫描（详见 2.2）。</div>
+    <p class="code-path">代码路径：<code>acemusic/backend/mlx/dit.py:158-183</code>（Tower.forward 逐层结构）· <code>acemusic/backend/pytorch/nanovllm/layers.py:162-189</code>（Qwen35MLP SwiGLU）· <code>layers.py:81-100</code>（Qwen35RMSNorm 零中心权重 1+w）</p>
+
+    <details><summary>关键算法步骤 · Gated DeltaNet（GDN）混合器</summary>
+      <p>门控线性注意力：<code>q,k,v</code> 经因果 conv1d + SiLU 与 L2 归一化后进入 delta-rule 循环，产生固定大小状态 <code>S∈R^{Hv×Dv×Dk}</code>；输出再经门控 RMSNorm（<code>silu(gate)</code>）调制。</p>
+      <pre class="pseudocode"># mlx/dit.py:33-61  _gdn()  (简化为单次时间步)
+qkv = in_proj_qkv(x)                              # x:[S,2048] -> qkv:[S, key_dim*2 + v_dim]
+qkv = silu(conv1d(pad(qkv)))                       # 因果 conv1d(kernel)
+q, k, v = split(qkv)                               # q/k:[S,Hk,Dk], v:[S,Hv,Dv]
+q = q * rsqrt(sum(q*q)+eps);  k = k * rsqrt(sum(k*k)+eps)   # L2 归一化
+a = in_proj_a(x); beta = sigmoid(in_proj_b(x))      # 门控
+log_decay = -exp(A_log) * softplus(a + dt_bias)    # 逐头衰减
+S = zeros(Hv, Dv, Dk)
+out = delta_rule(q * Dk^-0.5, k, v, exp(log_decay), beta, S)   # 递推
+out = rms_norm(out) * norm.weight
+gate = silu(in_proj_z(x).reshape(v.shape))
+return out_proj((out * gate).reshape(S, -1))</pre>
+      <p class="formula">delta-rule 递推（每 token）：<code>S_t = exp(log_decay)·S_{t-1} + beta·k_t^T·v_t</code>；输出 <code>o_t = q_t·S_t</code>。<code>in_proj_qkv</code> 输出维 = <code>key_dim×2 + num_v_heads×head_v_dim</code>。</p>
+      <p class="code-path">代码路径：<code>acemusic/backend/mlx/dit.py:33-61</code>（_gdn）· <code>acemusic/backend/pytorch/dit_tower.py:138-153</code>（_gdn_with_query）· 各 GDN 投影名见 <code>src/cpp/convert/convert_dit.py:117-125</code>（in_proj_qkv/z/a/b + out_proj + conv1d + dt_bias + A_log + norm）</p>
+      <table>
+        <tr><th>项</th><th>内容</th></tr>
+        <tr><td>输入</td><td>归一化隐藏态 x: [S, 2048]</td></tr>
+        <tr><td>输出</td><td>混合特征 u: [S, 2048]</td></tr>
+        <tr><td>权重参数</td><td>in_proj_qkv / in_proj_z / in_proj_a / in_proj_b / out_proj / conv1d / dt_bias / A_log / norm.weight</td></tr>
+        <tr><td>精度</td><td>bf16 计算；A_log/softplus/状态 S 用 fp32（<code>mlx/dit.py:45-48</code>）</td></tr>
+        <tr><td>状态大小</td><td>循环状态 S: [Hv, Dv, Dk] 每层固定（与序列长无关 → 长序列低成本）</td></tr>
+      </table>
+    </details>
+
+    <details><summary>关键算法步骤 · 全注意力混合器（Qwen3.5 注意力）</summary>
+      <p>全注意力层（LM 每第 4 层）与 DSpark/DiT 全注意力共用 Qwen3.5 公式：Q/K 先 RMSNorm（零中心权重 1+w）再做部分旋转位置编码（partial RoPE，仅前 <code>head_dim·partial_rotary_factor</code> 维，half-split 旋转），含注意力门控。</p>
+      <p class="formula"><code>Q = RoPE(QNorm(W_q·x))</code>，<code>K = RoPE(KNorm(W_k·x))</code>，<code>V = W_v·x</code>；<code>Attn = softmax(QK^T·(Dk^{-1/2}) + gate)</code>；<code>O = W_o·Attn·V</code>。</p>
+      <p class="code-path">代码路径：<code>acemusic/backend/pytorch/nanovllm/layers.py:235-265</code>（RotaryEmbedding / apply_rope）· <code>layers.py:368-426</code>（qk_norm_rope_gate 融合核）· <code>dspark.py:45-70</code>（DraftAttention 同源实现）</p>
+    </details>
+
+    <details><summary>关键算法步骤 · SwiGLU MLP</summary>
+      <p class="formula"><code>MLP(x) = down(silu(gate(x)) · up(x))</code>；<code>gate_proj/up_proj: [2048→6144]</code>，<code>down_proj: [6144→2048]</code>。推理时 gate/up 可融合为一张 <code>[2048→12288]</code> 矩阵减少访存。</p>
+      <p class="code-path">代码路径：<code>acemusic/backend/pytorch/nanovllm/layers.py:162-189</code>（Qwen35MLP，combine 融合 gate/up）· <code>layers.py:192-208</code>（silu_mul 融合激活）</p>
+      <table>
+        <tr><th>项</th><th>内容</th></tr>
+        <tr><td>输入/输出</td><td>x: [S,2048] → m: [S,2048]</td></tr>
+        <tr><td>权重参数</td><td>gate_proj[2048,6144], up_proj[2048,6144], down_proj[6144,2048]（无偏置）</td></tr>
+        <tr><td>精度</td><td>bf16；SiLU 门控在 fp32（<code>layers.py:158-159</code>）</td></tr>
+      </table>
+    </details>
+
+    <h4>2.1.3 三阶段自回归生成与输出头</h4>
+    <p>LM 生成一段连续文本，分三阶段，每阶段只能产出本阶段 token（防止文本/音乐 token 漂移）：<strong>Plan</strong>（tempo/key/meter/时长）→ <strong>Score</strong>（可选 ABC 乐谱，可读可编辑）→ <strong>Music tokens</strong>（每秒 25 个，词表 32768）。输出头与词嵌入表<strong>权重绑定（tied）</strong>，并支持按阶段限制打分行（restrict）——音乐阶段只对 32 801 行打分而非全词表 280 845 行，避免读整张表。</p>
+    <pre class="pseudocode"># flash_loop.py:124-186  Head (tied embedding + restrict)
+def restrict(self, allow=None, block=None):
+    if allow: rows = table.weight[ids]                    # 只取允许的 token 行
+    elif block: mask[block] = -inf
+def as_linear(self, hidden):
+    if rows is None: logits = table.as_linear(hidden)     # 全词表
+    else: scored = hidden @ rows.T;  logits = -inf 填充;  logits[...,ids]=scored</pre>
+    <p class="code-path">代码路径：<code>acemusic/lm/flash_loop.py:124-186</code>（Head.restrict / as_linear）· <code>acemusic/lm/stages.py:290-335</code>（LMStages.sample 三阶段协议）</p>
+
+    <details open><summary>2.1.4 DSpark 草稿模型（投机解码）</summary>
+      <p>逐 token 写音乐是瓶颈。DSpark 是一个小注意力块，读取骨干 5 个隐藏态抽头（<code>DEFAULT_TAPS=(1,8,15,22,29)</code>）作为「提示视图」，一次性并行提出 8 个候选 token，骨干单次前向验证并保留其自身会采样的部分，保证分布不变。Markov 头（rank 256）为块内从左到右提供顺序信号。</p>
+      <pre class="pseudocode"># nanovllm/dspark.py:245-276  draft()
+block = [anchor, mask, ..., mask]                 # 8 个 slot
+hidden = hidden_norm(embed(block))
+for layer in layers: hidden = layer(hidden, cache)   # 5 层全注意力(8头/2KV)
+logits = F.linear(norm(hidden), head)                # 一次投影整块
+for i in range(8):
+    bias = markov_w2 @ markov_w1[previous]           # Markov 链偏置
+    choice = choose(logits[i] + bias)
+    previous = token</pre>
+      <p class="code-path">代码路径：<code>acemusic/backend/pytorch/nanovllm/dspark.py:1-26</code>（设计说明）· <code>dspark.py:41</code>（DEFAULT_TAPS）· <code>dspark.py:45-70</code>（DraftAttention：8 头/2 KV）· <code>dspark.py:239-276</code>（draft 循环 + Markov 链）</p>
+      <table>
+        <tr><th>项</th><th>内容</th></tr>
+        <tr><td>层数</td><td>5 层全注意力（非因果，靠 Markov 链排序）</td></tr>
+        <tr><td>头配置</td><td>8 查询头 / 2 KV 头（GQA）</td></tr>
+        <tr><td>输入特征</td><td>5 个骨干抽头 concat = [pos, 5×2048]，fc: 10240→2048</td></tr>
+        <tr><td>块大小</td><td>8 token/轮（config block_size，默认 8）</td></tr>
+        <tr><td>Markov 头</td><td>markov_w1[2048→256]→markov_w2[256→词表]，逐 slot 链式偏置</td></tr>
+        <tr><td>共享表</td><td>embed_tokens / lm_head 复用骨干的绑定表（不复制 2 GiB）</td></tr>
+      </table>
+    </details>
+  </details>
+
+  <details open id="sec2-2"><summary>2.2 扩散变换器（DiT / FlowText2Music）</summary>
+    <p>DiT 把音乐 token + 文本条件去噪为 128 通道音频 latent（25 fps），采用流匹配（Flow Matching）。骨干是 24 层<strong>双向</strong> Qwen3.5 塔：GDN 层按奇偶反向扫描（odd 层沿 reverse 序列运行再还原），第 19、23 层为全注意力；第 18–23 层额外带 <strong>Refiner</strong>（16 个可学习向量，音频位置对其做注意力读入）。patch_size=1（每帧一个 patch）。</p>
+
+    <h4>2.2.1 输入投影与条件打包</h4>
+    <div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    VAL["noisy latent x: [L,128]"] --> TP["target_proj 128->2048"]
+    SRC["source latent: [L,128]"] --> SP["src_proj 128->2048"]
+    MK["chunk_mask"] --> ME["mask_embed"]
+    TM["time marks (每5帧)"] --> TE["time_embed"]
+    SP2["src_proj 输出"] --> CAT1["cat"]
+    ME --> CAT1
+    TE --> CAT1
+    CAT1 -->|"static_tail: [L,3*2048]"| PROJ["proj_in (target+static)"]
+    TP --> PROJ
+    MUSIC["music_tokens: [L]"] --> MT["ace_music_token_embed + proj"]
+    MT -->|"music_h: [L,2048]"| ADD["相加"]
+    PROJ -->|"audio_h: [L,2048]"| ADD
+    PROMPT["prompt_h"] --> PP["prompt_proj"]
+    LYRIC["lyric_h"] --> LP["lyric_proj"]
+    VOCAL["null_vocal [1,2048]"] --> VP["(广播)"]
+    PP --> PREFIX["prefix_h: [Tp+Tl+1, 2048]"]
+    LP --> PREFIX
+    VP --> PREFIX
+    TIME["timestep t"] --> TMB["t_embed.mlp (256->2048)"]
+    TMB -->|"[1,2048]"| PACK["pack: prefix|time|audio"]
+    PREFIX --> PACK
+    ADD --> PACK
+    PACK -->|"packed: [1, S, 2048]"| TOWER["DiT 骨干塔"]
+    class TP,SP,PP,LP key;
+    </div>
+    <div class="diag-cap">图 4：DiT 输入侧——latent/token/掩码/时间打包为统一序列，前缀为 prompt+lyric+null_vocal。</div>
+    <p class="formula">patch_size=1 分支：<code>audio_h = linear(concat(target_emb, static_tail), proj_in.weight[:,:,0], bias) + music_h</code>；<code>packed = [prompt_h | lyric_h | vocal | time_h | audio_h]</code>（<code>proj_in</code> 为 <code>Conv1d(4·2048 → 2048, 1)</code>，拆成 target 2048 + static 3·2048 两部分）。</p>
+    <p class="code-path">代码路径：<code>acemusic/backend/pytorch/dit_model.py:190-255</code>（FlowText2Music.__init__ / forward / prepare_window）· <code>dit_model.py:15-68</code>（TimestepEmbedding 256 维正弦 + SiLU MLP）· <code>src/cpp/convert/convert_dit.py:135-150</code>（各投影张量名）</p>
+    <table>
+      <tr><th>投影</th><th>权重 shape</th><th>含义</th></tr>
+      <tr><td>target_proj</td><td>[128→2048]</td><td>噪声 latent → 隐藏维</td></tr>
+      <tr><td>src_proj</td><td>[128→2048]</td><td>source（静音 latent）→ 隐藏维</td></tr>
+      <tr><td>prompt_proj / lyric_proj</td><td>[text_width→2048]</td><td>文本条件 → 隐藏维</td></tr>
+      <tr><td>proj_in</td><td>Conv1d(4·2048→2048, 1)</td><td>target+static 融合投影（patch=1 取 [:,:,0]）</td></tr>
+      <tr><td>proj_out</td><td>ConvTranspose1d(2048→2048, 1)</td><td>输出反投影（取 [:,:,0]）</td></tr>
+      <tr><td>flow_head</td><td>[2048→128]</td><td>预测流速度（velocity）</td></tr>
+      <tr><td>ace_music_token_embed + proj</td><td>Embedding(32768, w) + [w→2048]</td><td>音乐 token 嵌入并投影</td></tr>
+    </table>
+
+    <h4>2.2.2 双向骨干塔（GDN 反向扫描 + Refiner）</h4>
+    <div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    classDef core fill:#fce8e6,stroke:#d93025,stroke-width:2px,color:#8c1d18;
+    H["packed: [1,S,2048]"] --> L0["层 0..17 (GDN 双向 + 全注意力)"]
+    L0 --> L18["层 18..23 (GDN + Refiner)"]
+    L18 --> FIN["final_norm"] --> OUT["hidden: [1,S,2048]"]
+    OUT -->|"取 audio 行 [-L:]"| AUD["audio_out: [L,2048]"]
+    class L18 core;
+    </div>
+    <div class="diag-cap">图 5：DiT 骨干——双向 GDN 塔；后 6 层（18-23）带 Refiner 读入 16 个可学习向量。</div>
+    <p>GDN 层按奇偶反向扫描：<code>if bidirectional and index%2: hidden = layer(hidden[:, reverse])[:, reverse]</code>，残差/norm/MLP 位置无关，等价于整层在反向顺序运行。Refiner 在 mixer 之后、首个残差之前，让音频行对 16 个 <code>refiner_key/value</code> 向量做注意力，输出乘以标量 <code>refiner_scale</code> 加到音频位置。</p>
+    <p class="formula">Refiner：<code>update = Attn(audio_q, refiner_key, refiner_value)</code>；<code>audio = mixed[:,audio_start:] + refiner_scale · update</code>（<code>refiner_key/value∈R^{16×2048}</code>，<code>refiner_scale∈R</code>，仅层 18-23）。</p>
+    <p class="code-path">代码路径：<code>acemusic/backend/pytorch/dit_tower.py:237-295</code>（Tower，反向扫描 + Refiner 分派）· <code>dit_tower.py:114-135</code>（_load_refiner_buffers：层 18-23，(16,2048) bf16 + fp32 标量）· <code>dit_tower.py:215-234</code>（_refiner_layer）· <code>dit_tower.py:278-294</code>（forward 反向扫描逻辑）</p>
+
+    <h4>2.2.3 流匹配采样（Flow Matching / ODE）</h4>
+    <p>状态为 <code>(x0, eps)</code> 对，模型输入 <code>(1-t)·x0 + t·eps</code>，输出速度 velocity。默认 16 个求解区间、midpoint 采样器（每区间 2 次前向 = 32 NFE），也可用 Euler / AB3（Adams-Bashforth）。续写窗口时锁定的重叠段直接替换为 <code>(1-t)·reference + t·noise</code>。</p>
+    <pre class="pseudocode"># dit_sampling.py:134-141  midpoint
+for start, end in zip(times, times[1:]):
+    state = (1-start)*x0 + start*eps
+    first = predict(x0, eps, start)                     # 前向 1
+    middle = predict(state - start*first, state + (1-start)*first, (start+end)/2)  # 前向 2
+    x0, eps = state - start*middle, state + (1-start)*middle
+return x0</pre>
+    <p class="code-path">代码路径：<code>acemusic/solver.py:9-27</code>（evaluations=2·steps、midpoint、default_steps）· <code>acemusic/backend/pytorch/dit_sampling.py:114-144</code>（flow_sample：euler/midpoint/ab3）· <code>acemusic/backend/pytorch/dit.py:353-426</code>（generate：锁定期替换、nfe 计算）</p>
+    <table>
+      <tr><th>项</th><th>内容</th></tr>
+      <tr><td>采样器</td><td>midpoint（默认）/ euler / ab3</td></tr>
+      <tr><td>默认步数</td><td>16 求解区间 → midpoint 32 次前向/窗口（<code>solver.py:9</code>）</td></tr>
+      <tr><td>时间移位</td><td><code>t = shift·u/(1+(shift-1)·u)</code>（config["sampler"]["shift"]）</td></tr>
+      <tr><td>引导</td><td>默认 guidance scale=1（无 CFG）</td></tr>
+      <tr><td>精度</td><td>状态 x0/eps 保持 fp32；模型输出 cast 回 fp32</td></tr>
+    </table>
+  </details>
+
+  <details open id="sec2-3"><summary>2.3 音频解码器（EAR_VAE2 谱解码）</summary>
+    <p>卷积上采样解码器（继承 EAR_VAE2，仅保留 decoder+激活+iSTFT）：128 维 latent → 1D 瓶颈 → 展成 8 个频率 bin → 左/右声道各走 7 个转置卷积阶段 → 7×7 头卷积输出左右复频谱（实部/虚部）→ 4096 点 iSTFT 还原 48kHz 立体声。激活为 SnakeBeta（逐频率 bin 可学习周期激活）。</p>
+    <div class="mermaid">
+flowchart TD
+    classDef key fill:#e8f0fe,stroke:#1668dc,stroke-width:1.5px,color:#0b2b52;
+    L["latent: [L,128]"] --> BOT["Bottleneck1D 128->64*C0 (2048)"]
+    BOT --> RS["reshape + permute [B,8*C0,T,8]"]
+    RS --> PRE["pre_split_block 8*C0->16*C0"]
+    PRE --> SPLIT["chunk -> 左/右 各 [B,8*C0,T,8]"]
+    SPLIT --> STG["7 级 DecoderBlock 转置卷积"]
+    STG --> HEAD["output_conv 7x7 -> 2 (实/虚)"]
+    HEAD --> ISTFT["iSTFT 4096/480/4096"]
+    ISTFT --> OUT["48kHz 立体声 PCM"]
+    class STG,HEAD key;
+    </div>
+    <div class="diag-cap">图 6：谱解码器——C0=32（config width），7 个上采样阶段逐级翻倍时间/频率分辨率。</div>
+    <p class="formula">7 级规格（输入/输出通道乘子、stride(时间,频率)、频率除数）：<code>(8,8,(2,2),256) → (8,4,(2,2),128) → (4,4,(1,2),64) → (4,4,(1,2),32) → (4,2,(1,4),16) → (2,2,(1,2),4) → (2,1,(1,2),2)</code>；每级 <code>DecoderBlock = conv1(3×3) + transposed_conv + nearest 上采样投影 shortcut</code>。</p>
+    <p class="formula">SnakeBeta 激活：<code>y = sin(x·α)² / (β + eps) + x</code>，α/β 逐频率 bin（或逐通道）log-scale 可学习，<code>α</code> 初始化为对数频率先验。</p>
+    <p class="code-path">代码路径：<code>acemusic/backend/pytorch/audio_decoder_model.py:259-318</code>（SpecDecoder：C0/D/n_fft/7 级/输出头）· <code>audio_decoder_model.py:158-219</code>（DecoderBlock）· <code>audio_decoder_model.py:222-242</code>（Bottleneck1D）· <code>audio_decoder_model.py:51-112</code>（SnakeBeta2d）· <code>audio_decoder_model.py:15-48</code>（istft_center_true）· <code>acemusic/backend/pytorch/audio_decoder.py:100-110</code>（_decode_chunk：iSTFT 4096/480/4096）</p>
+    <table>
+      <tr><th>项</th><th>内容</th></tr>
+      <tr><td>输入/输出</td><td>latent [L,128] → 立体声 PCM [samples, 2]</td></tr>
+      <tr><td>基宽 C0</td><td>32（config["width"]），瓶颈 64·C0 = 2048 通道</td></tr>
+      <tr><td>FFT</td><td>n_fft=4096，hop=480，win=4096（Hann）</td></tr>
+      <tr><td>每 latent 采样</td><td>1920（=48000/25）</td></tr>
+      <tr><td>精度</td><td>fp16 主计算（CUDA/MUSA 默认），iSTFT 保持 fp32</td></tr>
+      <tr><td>分块</td><td>chunk_frames=128，chunk_overlap=32，按块流式解码</td></tr>
+    </table>
+  </details>
+</details>
+
+
+
+<details open id="sec4"><summary>4. 参考文献</summary>
+  <ol class="ref-list">
+    <li id="ref1">ACE Music Team. <em>ACE Music V1 Flash: Loop Is All You Need for SOTA Music Generation</em>. <a href="https://github.com/ACE-Music/ACE-Music-V1-Flash">GitHub 仓库</a>（README.md、docs/HOW_IT_WORKS.md）</li>
+    <li id="ref2">Gong, J. et al. (2026). <em>Towards Looped Models Done Right</em>. <a href="https://arxiv.org/abs/2610.23036">arXiv:2610.23036</a></li>
+    <li id="ref3">Qwen Team. <em>Qwen3.5-2B-Base</em>. <a href="https://huggingface.co/Qwen/Qwen3.5-2B-Base">Hugging Face</a></li>
+    <li id="ref4">Eps-Acoustic-Revolution-Lab. <em>EAR_VAE2</em>. <a href="https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2">GitHub</a>（音频解码器继承来源，Apache-2.0）</li>
+    <li id="ref5">m-a-p. <em>YuE2</em> / <em>SheetSage2</em> / <em>MERT</em>. <a href="https://huggingface.co/m-a-p">Hugging Face</a>（评估与乐谱组件，CC-BY-NC-4.0）</li>
+  </ol>
+</details>
+
+</body>
+</html>

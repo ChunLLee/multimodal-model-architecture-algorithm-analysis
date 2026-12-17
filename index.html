@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI & 具身智能大模型架构分析库</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.75; margin: 0 auto; max-width: 1200px; padding: 24px; color: #1f2937; background: #fff; }
+  h1 { border-bottom: 3px solid #1668dc; padding-bottom: 8px; color: #0b2b52; }
+  h2 { border-bottom: 1px solid #d1d5db; padding-bottom: 6px; margin-top: 1.8em; color: #1668dc; }
+  p { color: #4b5563; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 0.9em; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+  th, td { border: 1px solid #e5e7eb; padding: 12px 14px; text-align: left; vertical-align: middle; }
+  th { background: #f3f4f6; color: #0b2b52; font-weight: 600; }
+  tr:hover { background-color: #f9fafb; }
+  a { color: #1668dc; text-decoration: none; font-weight: 500; }
+  a:hover { text-decoration: underline; }
+  .badge { display: inline-block; padding: 2px 8px; font-size: 0.8em; font-weight: 600; border-radius: 4px; background: #eef3fc; color: #1668dc; margin: 2px 0; }
+  .pending { background: #f3f4f6; color: #9aa0a6; font-style: italic; }
+</style>
+</head>
+<body>
+
+<h1>AI & 具身智能大模型架构分析库</h1>
+<p>本系统对最前沿的深度学习/生成式模型进行「架构级深度拆解」，自顶向下梳理前向、推理及底层算子流。您可以点击各领域下的超链接查看高可折叠、富交互、自带三件套（伪代码、Mermaid 时序流、芯片分析）的离线架构报告。</p>
+
+<h2>🤖 具身智能 (Embodied AI / VLA / WAM)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>模型名称</th>
+      <th>发布年月</th>
+      <th>研发机构</th>
+      <th>模型规格/参数量</th>
+      <th>支持的功能/应用场景</th>
+      <th>核心架构特征与技术栈</th>
+      <th>架构分析报告</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>OpenPi (π₀ / π₀.₅)</strong></td>
+      <td>2024年10月</td>
+      <td>Physical Intelligence</td>
+      <td>~2.9B<br>(2.6B VLM + 311M 专家)</td>
+      <td>机械臂闭环轨迹控制、多摄像头RGB图像融合动作采样、Flow-matching去噪</td>
+      <td>
+        <span class="badge">Dual-Backbone</span> 
+        <span class="badge">Co-Attention</span> 
+        <span class="badge">adaRMSNorm</span> 
+        <span class="badge">Flow-Matching</span>
+        <span class="badge">ViT</span>
+        <span class="badge">VLA</span>
+      </td>
+      <td><a href="https://raw.githack.com/ChunLLee/multimodal-model-architecture-algorithm-analysis/main/%E5%85%B7%E8%BA%AB%E6%99%BA%E8%83%BD/openpi.html" target="_blank">👉 查阅详细架构报告</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>🎵 音频生成 (Audio Generation / Music)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>模型名称</th>
+      <th>发布年月</th>
+      <th>研发机构</th>
+      <th>模型规格/参数量</th>
+      <th>支持的功能/应用场景</th>
+      <th>核心架构特征与技术栈</th>
+      <th>架构分析报告</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>ACE Music V1 Flash</strong></td>
+      <td>2026年12月</td>
+      <td>ACE Music Team</td>
+      <td>~4B<br>(2B LM + 2B DiT)</td>
+      <td>长音频音乐端到端生成、流式立体声渲染、可交互编辑乐谱</td>
+      <td>
+        <span class="badge">Looped-Transformer</span> 
+        <span class="badge">Flow-Matching</span> 
+        <span class="badge">DiT</span> 
+        <span class="badge">SnakeBeta</span>
+        <span class="badge">Audio-Decoder</span>
+      </td>
+      <td><a href="https://raw.githack.com/ChunLLee/multimodal-model-architecture-algorithm-analysis/main/%E9%9F%B3%E9%A2%91%E7%94%9F%E6%88%90/ace_music_v1_flash.html" target="_blank">👉 查阅详细架构报告</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>🎬 视频生成 (Video Generation / Diffusion / DiT)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>模型名称</th>
+      <th>发布年月</th>
+      <th>研发机构</th>
+      <th>模型规格/参数量</th>
+      <th>支持的功能/应用场景</th>
+      <th>核心架构特征与技术栈</th>
+      <th>架构分析报告</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>MiniMax H3</strong></td>
+      <td>2024年12月</td>
+      <td>MiniMax (名之境)</td>
+      <td>~33B<br>(激活 20B)</td>
+      <td>全模态上下文联合输入、高保真2K音视频生成、超低延迟无缝立体声重建</td>
+      <td>
+        <span class="badge">3D-Causal-CNN</span> 
+        <span class="badge">ViT3D-Decoder</span> 
+        <span class="badge">MM-RoPE</span>
+        <span class="badge">Flow-Matching</span>
+        <span class="badge">VLA</span>
+      </td>
+      <td><a href="https://raw.githack.com/ChunLLee/multimodal-model-architecture-algorithm-analysis/main/%E8%A7%86%E9%A2%91%E7%94%9F%E6%88%90/minimax_h3.html" target="_blank">👉 查阅详细架构报告</a></td>
+    </tr>
+    <tr>
+      <td><strong>MAGI-2</strong></td>
+      <td>2026年02月</td>
+      <td>SandAI</td>
+      <td>超大规模稀疏 MoE<br>(256 专家)</td>
+      <td>全参考时空高维图像生成、流匹配去噪、超大规模视频渲染</td>
+      <td>
+        <span class="badge">Multi-Head-MoE</span> 
+        <span class="badge">MHC-Modulation</span> 
+        <span class="badge">Sink-Attention</span>
+        <span class="badge">Snake-Activation</span>
+      </td>
+      <td><a href="https://raw.githack.com/ChunLLee/multimodal-model-architecture-algorithm-analysis/main/%E8%A7%86%E9%A2%91%E7%94%9F%E6%88%90/magi_2.html" target="_blank">👉 查阅详细架构报告</a></td>
+    </tr>
+    <tr>
+      <td><strong>Sora (等效分析)</strong></td>
+      <td>2024年02月</td>
+      <td>OpenAI</td>
+      <td><em>待评估</em></td>
+      <td>高保真物理仿真长视频生成、镜头连贯去噪</td>
+      <td>
+        <span class="badge">DiT (Diffusion Transformer)</span> 
+        <span class="badge">Space-Time Latent Patches</span>
+        <span class="badge">VAE</span>
+      </td>
+      <td><span class="badge pending">⌛ 待整理补入</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>💬 大语言模型 (Large Language Models)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>模型名称</th>
+      <th>发布年月</th>
+      <th>研发机构</th>
+      <th>模型规格/参数量</th>
+      <th>支持的功能/应用场景</th>
+      <th>核心架构特征与技术栈</th>
+      <th>架构分析报告</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>DeepSeek-V3</strong></td>
+      <td>2024年12月</td>
+      <td>DeepSeek (深度求索)</td>
+      <td>671B<br>(激活 37B)</td>
+      <td>高吞吐多轮对话推理、代码/逻辑生成、复杂工程解答</td>
+      <td>
+        <span class="badge">MLA (Multi-head Latent Attention)</span> 
+        <span class="badge">DeepSeekMoE</span> 
+        <span class="badge">DualPipe</span> 
+        <span class="badge">FP8</span>
+        <span class="badge">RoPE</span>
+      </td>
+      <td><span class="badge pending">⌛ 待整理补入</span></td>
+    </tr>
+  </tbody>
+</table>
+
+</body>
+</html>
